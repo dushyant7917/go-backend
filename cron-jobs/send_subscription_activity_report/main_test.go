@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"go-backend/pkg/utils"
+
 	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -113,7 +115,7 @@ func TestCancelledQueryCoversAllGateways(t *testing.T) {
 	}
 	byPhone := map[string]got{}
 	for _, r := range rows {
-		byPhone[deref(r.Phone)] = got{r.Gateway, r.PaidFirstCycle}
+		byPhone[utils.Deref(r.Phone)] = got{r.Gateway, r.PaidFirstCycle}
 	}
 
 	want := map[string]got{

@@ -65,7 +65,7 @@ type createRequest struct {
 	MaxDebitAmount      int64     `json:"max_debit_amount"`     // recurring, minor units
 	Amount              int64     `json:"amount"`               // one_time, minor units
 	StartAt             time.Time `json:"start_at"`             // recurring only (required there, checked by the service); a one-time payment starts now
-	BillingFrequency    string    `json:"billing_frequency" binding:"required,oneof=daily weekly fortnightly bimonthly monthly quarterly half_yearly yearly"`
+	BillingFrequency    string    `json:"billing_frequency" binding:"required,oneof=weekly fortnightly monthly quarterly half_yearly yearly"`
 	OneTimeKind         string    `json:"one_time_kind" binding:"omitempty,oneof=order payment_link"`
 	ReturnURL           string    `json:"return_url"`
 }

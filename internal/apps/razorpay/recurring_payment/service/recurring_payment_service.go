@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +15,7 @@ import (
 	"golang.org/x/time/rate"
 
 	metaEventSvc "go-backend/internal/apps/meta_event/service"
-	metaDatasetModels "go-backend/internal/apps/metadataset/config/models"
 	metaDatasetRepository "go-backend/internal/apps/metadataset/config/repository"
-	posthogModels "go-backend/internal/apps/posthog/config/models"
 	"go-backend/internal/apps/posthog/config/repository"
 	clientModels "go-backend/internal/apps/razorpay/config/models"
 	razorpayConfigRepository "go-backend/internal/apps/razorpay/config/repository"
@@ -29,7 +24,9 @@ import (
 	userModels "go-backend/internal/apps/user/models"
 	userRepo "go-backend/internal/apps/user/repository"
 	"go-backend/internal/common/billingwindow"
-	"go-backend/internal/common/constants"
+	"go-backend/internal/common/parallel"
+	"go-backend/internal/common/paymentanalytics"
+	"go-backend/internal/common/tenureladder"
 
 	"go-backend/pkg/analytics"
 	"go-backend/pkg/notification"
@@ -56,6 +53,9 @@ type RecurringPaymentService interface {
 	GetRecurringPaymentStatus(userID uuid.UUID, appName string) (*models.RecurringPaymentStatusResponse, error)
 	HandleWebhook(payload []byte, signature string) error
 
+	// WaitForEvents blocks until the background analytics events are delivered (crons call it before exiting).
+	WaitForEvents()
+
 	// Cron job methods
 	ProcessNewBillingCycles() error  // Cron A: Create new billing cycles and send notifications
 	RetryFailedBillingCycles() error // Cron B: Retry failed billing cycles
@@ -65,20 +65,20 @@ type RecurringPaymentService interface {
 
 // recurringPaymentService implements RecurringPaymentService interface
 type recurringPaymentService struct {
-	repo              repo.RecurringPaymentRepository
-	configRepo        razorpayConfigRepository.RazorpayConfigRepository
-	userRepo          userRepo.UserRepository
-	metaDatasetRepo   metaDatasetRepository.MetaDatasetConfigRepository
-	posthogConfigRepo repository.PostHogConfigRepository
-	metaEventService  metaEventSvc.MetaEventService
-	clientCache       map[string]*razorpay.Client
-	configCache       map[string]*clientModels.RazorpayConfig
-	cacheMutex        sync.RWMutex
-	metaDatasetClient *notification.MetaDatasetClient
-	posthogClient     *analytics.PostHogClient
+	repo        repo.RecurringPaymentRepository
+	configRepo  razorpayConfigRepository.RazorpayConfigRepository
+	userRepo    userRepo.UserRepository
+	clientCache map[string]*razorpay.Client
+	configCache map[string]*clientModels.RazorpayConfig
+	cacheMutex  sync.RWMutex
+	// meta and posthog build and send the Meta CAPI and PostHog events (shared with the autopay system).
+	meta    *paymentanalytics.MetaPublisher
+	posthog *paymentanalytics.PostHogPublisher
 	// Per-resource rate limiters for cron job Razorpay API calls (90 req/min assumed)
 	orderLimiter   *rate.Limiter
 	paymentLimiter *rate.Limiter
+	// events tracks the analytics goroutines (PostHog, Meta) so a cron can wait for them before it exits.
+	events sync.WaitGroup
 }
 
 // razorpayAPIRateLimit is the assumed per-resource rate limit (90 req/min = 1.5 req/sec).
@@ -96,18 +96,15 @@ func NewRecurringPaymentService(
 	metaEventService metaEventSvc.MetaEventService,
 ) RecurringPaymentService {
 	return &recurringPaymentService{
-		repo:              repo,
-		configRepo:        configRepo,
-		userRepo:          userRepo,
-		metaDatasetRepo:   metaDatasetRepo,
-		posthogConfigRepo: posthogConfigRepo,
-		metaEventService:  metaEventService,
-		clientCache:       make(map[string]*razorpay.Client),
-		configCache:       make(map[string]*clientModels.RazorpayConfig),
-		metaDatasetClient: notification.NewMetaDatasetClient(),
-		posthogClient:     analytics.NewPostHogClient(),
-		orderLimiter:      rate.NewLimiter(razorpayAPIRateLimit, razorpayAPIBurst),
-		paymentLimiter:    rate.NewLimiter(razorpayAPIRateLimit, razorpayAPIBurst),
+		repo:           repo,
+		configRepo:     configRepo,
+		userRepo:       userRepo,
+		clientCache:    make(map[string]*razorpay.Client),
+		configCache:    make(map[string]*clientModels.RazorpayConfig),
+		orderLimiter:   rate.NewLimiter(razorpayAPIRateLimit, razorpayAPIBurst),
+		paymentLimiter: rate.NewLimiter(razorpayAPIRateLimit, razorpayAPIBurst),
+		meta:           &paymentanalytics.MetaPublisher{Events: metaEventService, Configs: metaDatasetRepo, Client: notification.NewMetaDatasetClient(), FindUser: userRepo.FindByID},
+		posthog:        &paymentanalytics.PostHogPublisher{Configs: posthogConfigRepo, Client: analytics.NewPostHogClient(), FindUser: userRepo.FindByID},
 	}
 }
 
@@ -169,40 +166,32 @@ func (s *recurringPaymentService) getConfig(appName string) (*clientModels.Razor
 	return config, nil
 }
 
+// async runs fn in the background and tracks it: analytics must never block a payment, but a cron process exits as
+// soon as its job returns, so WaitForEvents lets it flush them first. A panic in fn is logged and reported.
+func (s *recurringPaymentService) async(fn func()) {
+	s.events.Add(1)
+	go func() {
+		defer s.events.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Printf("[recurring_payment events] PANIC: %v\n", r)
+				sentry.CaptureException(fmt.Errorf("[recurring_payment events] panic: %v", r))
+			}
+		}()
+		fn()
+	}()
+}
+
+// WaitForEvents blocks until every analytics event started so far has been delivered. Cron binaries call it before
+// exiting.
+func (s *recurringPaymentService) WaitForEvents() { s.events.Wait() }
+
 // ==================== Generic Helpers ====================
 
 // waitForRateLimit blocks until the rate limiter grants a token.
 // Uses context.Background() because cron jobs have no cancellation context.
 func waitForRateLimit(limiter *rate.Limiter) {
 	_ = limiter.Wait(context.Background())
-}
-
-const maxConcurrency = 5
-
-// processInParallel runs a processor function in parallel over items with bounded concurrency
-func processInParallel[T any](items []T, processor func(T) error, logPrefix string) {
-	sem := make(chan struct{}, maxConcurrency)
-	var wg sync.WaitGroup
-
-	for _, item := range items {
-		wg.Add(1)
-		sem <- struct{}{} // acquire semaphore
-
-		go func(item T) {
-			defer wg.Done()
-			defer func() { <-sem }() // release semaphore
-			defer func() {
-				if r := recover(); r != nil {
-					fmt.Printf("[%s] PANIC: %v\n", logPrefix, r)
-				}
-			}()
-
-			if err := processor(item); err != nil {
-				fmt.Printf("[%s] ERROR: %v\n", logPrefix, err)
-			}
-		}(item)
-	}
-	wg.Wait()
 }
 
 // transientErrorDescriptionPhrases are substrings (matched case-insensitively) in a
@@ -293,6 +282,30 @@ func scheduleRetry(billingCycle *models.BillingCycle) {
 	billingCycle.NextAttemptAt = &nextRetry
 }
 
+// closePendingCycle ends a pending billing cycle that can never be charged because its mandate is gone: it takes the
+// given status and loses its retry time, so it stops counting as an active period (IsSubscriptionActive counts pending
+// cycles). A cycle that is not pending is left alone. Reports whether it changed bc.
+func closePendingCycle(bc *models.BillingCycle, status models.BillingCycleStatus) bool {
+	if bc == nil || bc.Status != models.BillingCycleStatusPending {
+		return false
+	}
+	bc.Status = status
+	bc.NextAttemptAt = nil
+	return true
+}
+
+// failCycleAndExpire ends a billing cycle whose charge attempts are used up: the cycle fails and the recurring
+// payment expires.
+func failCycleAndExpire(bc *models.BillingCycle, rp *models.RecurringPayment) {
+	bc.Status = models.BillingCycleStatusFailed
+	rp.Status = models.RecurringPaymentStatusExpired
+}
+
+// recurringPaymentEnded reports whether a recurring payment is in a terminal state a late event must not revive or relabel.
+func recurringPaymentEnded(rp *models.RecurringPayment) bool {
+	return rp.Status == models.RecurringPaymentStatusCancelled || rp.Status == models.RecurringPaymentStatusExpired
+}
+
 // handlePaymentCaptured updates records for a captured payment, schedules next charge, and emits Meta event
 func (s *recurringPaymentService) handlePaymentCaptured(
 	paymentAttempt *models.PaymentAttempt,
@@ -320,7 +333,7 @@ func (s *recurringPaymentService) handlePaymentCaptured(
 	// Schedule next charge; for yearly plans that succeeded on a retry, shorten tenure
 	var nextCharge time.Time
 	if recurringPayment.Frequency == "yearly" && paymentAttempt.AttemptNumber > 1 {
-		tenureMonths := calculateActualTenureMonths(paymentAttempt.AttemptNumber)
+		tenureMonths := tenureladder.Months(paymentAttempt.AttemptNumber)
 		nextCharge = billingCycle.StartAt.AddDate(0, tenureMonths, 0)
 		newEndAt := nextCharge.Add(-24 * time.Hour)
 		billingCycle.EndAt = &newEndAt
@@ -333,12 +346,12 @@ func (s *recurringPaymentService) handlePaymentCaptured(
 	billingCycle.Amount = paymentAttempt.Amount
 
 	// Emit Meta event for Purchase
-	go s.registerPurchaseMetaEvent(recurringPayment, paymentAttempt, billingCycle)
+	s.async(func() { s.registerPurchaseMetaEvent(recurringPayment, paymentAttempt, billingCycle) })
 
 	// Emit PostHog event for payment captured
 	user, err := s.userRepo.FindByID(recurringPayment.UserID)
 	if err == nil {
-		go s.sendPostHogRecurringPaymentCapturedEvent(recurringPayment, paymentAttempt, user)
+		s.async(func() { s.sendPostHogRecurringPaymentCapturedEvent(recurringPayment, paymentAttempt, user) })
 	}
 }
 
@@ -367,7 +380,7 @@ func (s *recurringPaymentService) handlePaymentFailed(
 	// Emit PostHog event for payment failed
 	user, err := s.userRepo.FindByID(recurringPayment.UserID)
 	if err == nil {
-		go s.sendPostHogRecurringPaymentFailedEvent(recurringPayment, paymentAttempt, user)
+		s.async(func() { s.sendPostHogRecurringPaymentFailedEvent(recurringPayment, paymentAttempt, user) })
 	}
 
 	// Skip retry scheduling for authorization payment (cycle 0)
@@ -375,10 +388,15 @@ func (s *recurringPaymentService) handlePaymentFailed(
 		return
 	}
 
+	// A late failure on a recurring payment or cycle that already ended (cancelled, expired, failed) is only recorded on
+	// the attempt: it must not relabel cancelled as expired or schedule a retry on a closed cycle.
+	if recurringPaymentEnded(recurringPayment) || billingCycle.Status != models.BillingCycleStatusPending {
+		return
+	}
+
 	// Mark expired if max attempts reached
 	if billingCycle.ChargeAttempts >= maxChargeAttempts {
-		billingCycle.Status = models.BillingCycleStatusFailed
-		recurringPayment.Status = models.RecurringPaymentStatusExpired
+		failCycleAndExpire(billingCycle, recurringPayment)
 		return
 	}
 
@@ -434,15 +452,6 @@ func extractRazorpayError(err error) razorpayErrorInfo {
 	return info
 }
 
-// extractRazorpayErrorCode extracts only the error code from Razorpay error response
-func extractRazorpayErrorCode(err error) *string {
-	info := extractRazorpayError(err)
-	if info.Code == "" {
-		return nil
-	}
-	return &info.Code
-}
-
 // extractRazorpayErrorCodeFromInfo extracts error code pointer from errorInfo
 func extractRazorpayErrorCodeFromInfo(errorInfo razorpayErrorInfo) *string {
 	if errorInfo.Code == "" {
@@ -471,7 +480,7 @@ const (
 )
 
 // calculateAttemptAmount calculates the amount to charge based on attempt number and frequency.
-// Monthly: ₹10 deduction per attempt from attempt 2, floor ₹99.
+// Monthly: ₹25 deduction per attempt from attempt 2, floor ₹99.
 // Yearly: ₹100 deduction per attempt from attempt 2, floor ₹99.
 // All other frequencies: original logic (₹5/attempt from attempt 4, ₹1 floor).
 func calculateAttemptAmount(maxAmount int64, attemptNumber int, frequency string) int64 {
@@ -498,22 +507,6 @@ func calculateAttemptAmount(maxAmount int64, attemptNumber int, frequency string
 			return 100
 		}
 		return maxAmount - discount
-	}
-}
-
-// calculateActualTenureMonths returns the subscription tenure in months for a yearly plan
-// based on which attempt number succeeded. Attempt 1 → 12 months (full year),
-// attempts 2–3 → 3 months, attempts 4–5 → 2 months, attempt 6+ → 1 month.
-func calculateActualTenureMonths(attemptNumber int) int {
-	switch {
-	case attemptNumber <= 1:
-		return 12
-	case attemptNumber <= 3:
-		return 3
-	case attemptNumber <= 5:
-		return 2
-	default:
-		return 1
 	}
 }
 
@@ -555,26 +548,13 @@ func (s *recurringPaymentService) CreateAuthorizationOrder(req models.CreateAuth
 		return nil, fmt.Errorf("failed to find user: %w", err)
 	}
 
-	config, err := s.getConfig(req.AppName)
+	config, err := s.activeConfig(req.AppName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find razorpay config: %w", err)
+		return nil, err
 	}
 
-	if !config.IsActive {
-		return nil, errors.New("razorpay config is not active")
-	}
-
-	// Validate StartAt is far enough in the future (billingwindow.MinAuthLead).
-	// ProcessNewBillingCycles cron looks for next_charge_at inside the billingwindow notice window.
-	// If StartAt is too close, the cron will miss creating the first billing cycle
-	minStartAt := time.Now().UTC().Add(billingwindow.MinAuthLead)
-	if req.StartAt.Before(minStartAt) {
-		return nil, fmt.Errorf("start_at must be at least %.0f hours in the future", billingwindow.MinAuthLead.Hours())
-	}
-
-	// Validate authorization_amount <= max_amount (Razorpay requirement for UPI recurring)
-	if req.AuthorizationAmount > req.MaxAmount {
-		return nil, fmt.Errorf("authorization_amount (%d) cannot be greater than max_amount (%d)", req.AuthorizationAmount, req.MaxAmount)
+	if err := validateAuthorizationTerms(req.StartAt, req.AuthorizationAmount, req.MaxAmount); err != nil {
+		return nil, err
 	}
 
 	razorpayClient := s.getRazorpayClient(config)
@@ -620,47 +600,29 @@ func (s *recurringPaymentService) CreateRegistrationLink(req models.CreateRegist
 		return nil, fmt.Errorf("failed to find user: %w", err)
 	}
 
-	// Validate required user fields
-	if user.Email == nil || *user.Email == "" {
-		return nil, errors.New("user email is required")
-	}
-	if user.CountryCode == nil || *user.CountryCode == "" {
-		return nil, errors.New("user country_code is required")
-	}
-	if user.Phone == nil || *user.Phone == "" {
-		return nil, errors.New("user phone is required")
-	}
-
-	config, err := s.getConfig(req.AppName)
+	email, contact, err := userContact(user)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find razorpay config: %w", err)
+		return nil, err
 	}
 
-	if !config.IsActive {
-		return nil, errors.New("razorpay config is not active")
+	config, err := s.activeConfig(req.AppName)
+	if err != nil {
+		return nil, err
 	}
 
-	// Validate StartAt is far enough in the future (billingwindow.MinAuthLead)
-	minStartAt := time.Now().UTC().Add(billingwindow.MinAuthLead)
-	if req.StartAt.Before(minStartAt) {
-		return nil, fmt.Errorf("start_at must be at least %.0f hours in the future", billingwindow.MinAuthLead.Hours())
-	}
-
-	// Validate authorization_amount <= max_amount (Razorpay requirement for UPI recurring)
-	if req.AuthorizationAmount > req.MaxAmount {
-		return nil, fmt.Errorf("authorization_amount (%d) cannot be greater than max_amount (%d)", req.AuthorizationAmount, req.MaxAmount)
+	if err := validateAuthorizationTerms(req.StartAt, req.AuthorizationAmount, req.MaxAmount); err != nil {
+		return nil, err
 	}
 
 	razorpayClient := s.getRazorpayClient(config)
 
-	contact := "+" + *user.CountryCode + *user.Phone
 	expireBy := time.Now().UTC().Add(24 * time.Hour).Unix()
 
 	// Create registration link via Razorpay Invoice API
 	// This API creates customer, order, and returns a hosted link in one call
 	linkData := map[string]interface{}{
 		"customer": map[string]interface{}{
-			"email":   *user.Email,
+			"email":   email,
 			"contact": contact,
 		},
 		"type":         "link",
@@ -701,14 +663,7 @@ func (s *recurringPaymentService) CreateRegistrationLink(req models.CreateRegist
 	fmt.Printf("[CreateRegistrationLink] Created registration link: %s, order: %s, customer: %s\n", shortURL, orderID, customerID)
 
 	// Create database records using the customer_id and order_id from Razorpay
-	authReq := models.CreateAuthorizationOrderRequest{
-		UserID:              req.UserID,
-		AppName:             req.AppName,
-		AuthorizationAmount: req.AuthorizationAmount,
-		MaxAmount:           req.MaxAmount,
-		StartAt:             req.StartAt,
-		Frequency:           req.Frequency,
-	}
+	authReq := models.CreateAuthorizationOrderRequest(req)
 	_, _, _, err = s.createAuthorizationDBRecords(authReq, customerID, &orderID, nil, nil)
 	if err != nil {
 		return nil, err
@@ -719,22 +674,57 @@ func (s *recurringPaymentService) CreateRegistrationLink(req models.CreateRegist
 	}, nil
 }
 
-// createRazorpayCustomer creates a customer in Razorpay, or fetches existing if already exists
-func (s *recurringPaymentService) createRazorpayCustomer(razorpayClient *razorpay.Client, user *userModels.User) (string, error) {
-	// Validate required user fields
+// userContact checks the user details Razorpay needs for a customer, order or payment and returns the email and the
+// contact ("+<country code><phone>").
+func userContact(user *userModels.User) (email, contact string, err error) {
 	if user.Email == nil || *user.Email == "" {
-		return "", errors.New("user email is required")
+		return "", "", errors.New("user email is required")
 	}
 	if user.CountryCode == nil || *user.CountryCode == "" {
-		return "", errors.New("user country_code is required")
+		return "", "", errors.New("user country_code is required")
 	}
 	if user.Phone == nil || *user.Phone == "" {
-		return "", errors.New("user phone is required")
+		return "", "", errors.New("user phone is required")
+	}
+	return *user.Email, "+" + *user.CountryCode + *user.Phone, nil
+}
+
+// activeConfig returns the app's Razorpay config for the current environment, failing when it does not exist or is not
+// active.
+func (s *recurringPaymentService) activeConfig(appName string) (*clientModels.RazorpayConfig, error) {
+	config, err := s.getConfig(appName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find razorpay config: %w", err)
+	}
+	if !config.IsActive {
+		return nil, errors.New("razorpay config is not active")
+	}
+	return config, nil
+}
+
+// validateAuthorizationTerms checks the terms of a new UPI mandate authorization: start_at must be far enough in the
+// future (billingwindow.MinAuthLead: the ProcessNewBillingCycles cron looks for next_charge_at inside the billingwindow
+// notice window, and would miss creating the first billing cycle if start_at is too close) and authorization_amount
+// cannot exceed max_amount (a Razorpay requirement for UPI recurring).
+func validateAuthorizationTerms(startAt time.Time, authorizationAmount, maxAmount int64) error {
+	if startAt.Before(time.Now().UTC().Add(billingwindow.MinAuthLead)) {
+		return fmt.Errorf("start_at must be at least %.0f hours in the future", billingwindow.MinAuthLead.Hours())
+	}
+	if authorizationAmount > maxAmount {
+		return fmt.Errorf("authorization_amount (%d) cannot be greater than max_amount (%d)", authorizationAmount, maxAmount)
+	}
+	return nil
+}
+
+// createRazorpayCustomer creates a customer in Razorpay, or fetches existing if already exists
+func (s *recurringPaymentService) createRazorpayCustomer(razorpayClient *razorpay.Client, user *userModels.User) (string, error) {
+	email, contact, err := userContact(user)
+	if err != nil {
+		return "", err
 	}
 
-	contact := "+" + *user.CountryCode + *user.Phone
 	customerData := map[string]interface{}{
-		"email":         *user.Email,
+		"email":         email,
 		"contact":       contact,
 		"fail_existing": 0,
 	}
@@ -743,7 +733,6 @@ func (s *recurringPaymentService) createRazorpayCustomer(razorpayClient *razorpa
 	if err != nil {
 		// If customer already exists, fetch by phone
 		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
-			contact := "+" + *user.CountryCode + *user.Phone
 			existingID, fetchErr := s.fetchCustomerByPhone(razorpayClient, contact)
 			if fetchErr != nil {
 				return "", fmt.Errorf("failed to fetch existing customer: %w", fetchErr)
@@ -754,7 +743,10 @@ func (s *recurringPaymentService) createRazorpayCustomer(razorpayClient *razorpa
 		return "", fmt.Errorf("failed to create razorpay customer: %w", err)
 	}
 
-	customerID := customer["id"].(string)
+	customerID, ok := customer["id"].(string)
+	if !ok || customerID == "" {
+		return "", errors.New("unexpected razorpay response: missing customer id")
+	}
 	fmt.Printf("[CreateAuthorizationOrder] Created customer: %s\n", customerID)
 	return customerID, nil
 }
@@ -900,29 +892,9 @@ func (s *recurringPaymentService) createAuthorizationDBRecords(
 
 // VerifyAuthorizationPayment verifies the authorization payment and activates the mandate
 func (s *recurringPaymentService) VerifyAuthorizationPayment(req models.VerifyAuthorizationPaymentRequest) (*models.RecurringPaymentResponse, error) {
-	paymentAttempt, err := s.repo.FindPaymentAttemptByOrderID(req.RazorpayOrderID)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errors.New("payment attempt not found")
-		}
-		return nil, err
-	}
-
-	billingCycle, recurringPayment, config, err := s.getPaymentRelatedRecords(paymentAttempt.BillingCycleID)
+	paymentAttempt, billingCycle, recurringPayment, payment, err := s.verifyCheckoutPayment(req.RazorpayOrderID, req.RazorpayPaymentID, req.RazorpaySignature)
 	if err != nil {
 		return nil, err
-	}
-
-	// Verify signature
-	if !s.verifySignature(req.RazorpayOrderID+"|"+req.RazorpayPaymentID, req.RazorpaySignature, config.RazorpayKeySecret) {
-		return nil, errors.New("invalid signature")
-	}
-
-	// Fetch payment details from Razorpay
-	razorpayClient := s.getRazorpayClient(config)
-	payment, err := razorpayClient.Payment.Fetch(req.RazorpayPaymentID, nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch payment: %w", err)
 	}
 
 	// Activate mandate using the same helper as webhook
@@ -935,6 +907,34 @@ func (s *recurringPaymentService) VerifyAuthorizationPayment(req models.VerifyAu
 
 	response := recurringPayment.ToResponse()
 	return &response, nil
+}
+
+// verifyCheckoutPayment is the common start of the two in-app checkout verifications: it finds the attempt of the order,
+// verifies Razorpay's checkout signature over "order|payment" with the app's key secret, and fetches the payment from
+// Razorpay.
+func (s *recurringPaymentService) verifyCheckoutPayment(orderID, paymentID, signature string) (*models.PaymentAttempt, *models.BillingCycle, *models.RecurringPayment, map[string]interface{}, error) {
+	paymentAttempt, err := s.repo.FindPaymentAttemptByOrderID(orderID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, nil, nil, errors.New("payment attempt not found")
+		}
+		return nil, nil, nil, nil, err
+	}
+
+	billingCycle, recurringPayment, config, err := s.getPaymentRelatedRecords(paymentAttempt.BillingCycleID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	if !s.verifySignature(orderID+"|"+paymentID, signature, config.RazorpayKeySecret) {
+		return nil, nil, nil, nil, errors.New("invalid signature")
+	}
+
+	payment, err := s.getRazorpayClient(config).Payment.Fetch(paymentID, nil, nil)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("failed to fetch payment: %w", err)
+	}
+	return paymentAttempt, billingCycle, recurringPayment, payment, nil
 }
 
 // getPaymentRelatedRecords fetches billing cycle, recurring payment, and config
@@ -955,21 +955,6 @@ func (s *recurringPaymentService) getPaymentRelatedRecords(billingCycleID uuid.U
 	}
 
 	return billingCycle, recurringPayment, config, nil
-}
-
-// fetchTokenIDFromPayment fetches payment details and extracts token_id
-func (s *recurringPaymentService) fetchTokenIDFromPayment(razorpayClient *razorpay.Client, paymentID string) (string, error) {
-	payment, err := razorpayClient.Payment.Fetch(paymentID, nil, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to fetch payment: %w", err)
-	}
-
-	tokenID, ok := payment["token_id"].(string)
-	if !ok || tokenID == "" {
-		return "", errors.New("token_id not found in payment")
-	}
-
-	return tokenID, nil
 }
 
 // fetchTokenByCustomerID fetches tokens by customer ID and returns the latest confirmed recurring token
@@ -1192,21 +1177,7 @@ func (s *recurringPaymentService) handlePaymentWebhook(eventType string, payload
 
 	fmt.Printf("[Webhook] Found payment attempt: id=%s, billing_cycle_id=%s\n", paymentAttempt.ID, paymentAttempt.BillingCycleID)
 
-	billingCycle, recurringPayment, config, err := s.getPaymentRelatedRecords(paymentAttempt.BillingCycleID)
-	if err != nil {
-		fmt.Printf("[Webhook ERROR] Failed to get payment related records: %v\n", err)
-		return err
-	}
-	fmt.Printf("[Webhook] Found billing_cycle=%s, recurring_payment=%s, config_app=%s\n", billingCycle.ID, recurringPayment.ID, config.AppName)
-
-	fmt.Printf("[Webhook] Verifying webhook signature...\n")
-	if !s.verifyWebhookSignature(rawPayload, signature, config.RazorpayWebhookSecret) {
-		fmt.Printf("[Webhook ERROR] Signature verification failed\n")
-		return errors.New("invalid webhook signature")
-	}
-	fmt.Printf("[Webhook] Signature verified successfully\n")
-
-	return s.processPaymentEvent(eventType, paymentEntity, paymentAttempt, billingCycle, recurringPayment)
+	return s.verifyAndProcessPaymentEvent(eventType, paymentEntity, paymentAttempt, rawPayload, signature)
 }
 
 // handlePaymentLinkPaidWebhook handles payment_link.paid webhook events.
@@ -1245,18 +1216,25 @@ func (s *recurringPaymentService) handlePaymentLinkPaidWebhook(payloadData map[s
 
 	fmt.Printf("[Webhook] Found payment attempt: id=%s, billing_cycle_id=%s\n", paymentAttempt.ID, paymentAttempt.BillingCycleID)
 
+	return s.verifyAndProcessPaymentEvent("payment.captured", paymentEntity, paymentAttempt, rawPayload, signature)
+}
+
+// verifyAndProcessPaymentEvent is the common tail of the payment webhooks, after the payment attempt was found: load
+// its records, verify the webhook signature with the app's secret (no state changes before that), then apply the event.
+func (s *recurringPaymentService) verifyAndProcessPaymentEvent(eventType string, paymentEntity map[string]interface{}, paymentAttempt *models.PaymentAttempt, rawPayload []byte, signature string) error {
 	billingCycle, recurringPayment, config, err := s.getPaymentRelatedRecords(paymentAttempt.BillingCycleID)
 	if err != nil {
+		fmt.Printf("[Webhook ERROR] Failed to get payment related records: %v\n", err)
+		return err
+	}
+	fmt.Printf("[Webhook] Found billing_cycle=%s, recurring_payment=%s, config_app=%s\n", billingCycle.ID, recurringPayment.ID, config.AppName)
+
+	fmt.Printf("[Webhook] Verifying webhook signature...\n")
+	if err := s.checkWebhookSignature(config, rawPayload, signature); err != nil {
 		return err
 	}
 
-	if !s.verifyWebhookSignature(rawPayload, signature, config.RazorpayWebhookSecret) {
-		fmt.Printf("[Webhook ERROR] Signature verification failed\n")
-		return errors.New("invalid webhook signature")
-	}
-	fmt.Printf("[Webhook] Signature verified successfully\n")
-
-	return s.processPaymentEvent("payment.captured", paymentEntity, paymentAttempt, billingCycle, recurringPayment)
+	return s.processPaymentEvent(eventType, paymentEntity, paymentAttempt, billingCycle, recurringPayment)
 }
 
 // extractPaymentEntity extracts the payment entity from webhook payload
@@ -1353,18 +1331,10 @@ func (s *recurringPaymentService) handleTokenConfirmed(tokenEntity map[string]in
 		fmt.Printf("[Webhook] Found recurring_payment=%s for customer=%s, token not yet set\n", rp.ID, customerID)
 	}
 
-	// Get config for signature verification (must happen before any state changes)
-	config, err := s.getConfig(rp.AppName)
-	if err != nil {
-		return fmt.Errorf("failed to get config: %w", err)
+	// Verify the webhook signature (must happen before any state changes)
+	if err := s.verifyWebhookForApp(rp.AppName, rawPayload, signature); err != nil {
+		return err
 	}
-
-	// Verify webhook signature
-	if !s.verifyWebhookSignature(rawPayload, signature, config.RazorpayWebhookSecret) {
-		fmt.Printf("[Webhook ERROR] Signature verification failed\n")
-		return errors.New("invalid webhook signature")
-	}
-	fmt.Printf("[Webhook] Signature verified successfully\n")
 
 	// Idempotency: skip if token already linked to this recurring payment
 	if rp.TokenID != nil && *rp.TokenID == tokenID {
@@ -1415,18 +1385,10 @@ func (s *recurringPaymentService) handleTokenCancelled(tokenID string, rawPayloa
 		return nil
 	}
 
-	// Get config for signature verification
-	config, err := s.getConfig(rp.AppName)
-	if err != nil {
-		return fmt.Errorf("failed to get config: %w", err)
+	// Verify the webhook signature
+	if err := s.verifyWebhookForApp(rp.AppName, rawPayload, signature); err != nil {
+		return err
 	}
-
-	// Verify webhook signature
-	if !s.verifyWebhookSignature(rawPayload, signature, config.RazorpayWebhookSecret) {
-		fmt.Printf("[Webhook ERROR] Signature verification failed\n")
-		return errors.New("invalid webhook signature")
-	}
-	fmt.Printf("[Webhook] Signature verified successfully\n")
 
 	// Find latest billing cycle for this recurring payment
 	bc, err := s.repo.FindLatestBillingCycleByRecurringPayment(rp.ID)
@@ -1447,7 +1409,7 @@ func (s *recurringPaymentService) handleTokenCancelled(tokenID string, rawPayloa
 
 	// Emit PostHog event before status change (following existing pattern)
 	if user != nil {
-		go s.sendPostHogRecurringPaymentCancelledEvent(rp, amount, user)
+		s.async(func() { s.sendPostHogRecurringPaymentCancelledEvent(rp, amount, user) })
 	}
 
 	// Update records in a single transaction
@@ -1460,10 +1422,14 @@ func (s *recurringPaymentService) handleTokenCancelled(tokenID string, rawPayloa
 		return fmt.Errorf("failed to update recurring payment: %w", err)
 	}
 
+	// EXPERIMENT:cancel-extend-6months (see extendLatestPaidCycleOnCancel)
+	if err := s.extendLatestPaidCycleOnCancel(tx, rp); err != nil {
+		s.repo.RollbackTransaction(tx)
+		return err
+	}
+
 	// Cancel pending billing cycle if it exists
-	if bc != nil && bc.Status == models.BillingCycleStatusPending {
-		bc.Status = models.BillingCycleStatusCancelled
-		bc.NextAttemptAt = nil
+	if closePendingCycle(bc, models.BillingCycleStatusCancelled) {
 		if err := s.repo.UpdateBillingCycle(tx, bc); err != nil {
 			s.repo.RollbackTransaction(tx)
 			return fmt.Errorf("failed to update billing cycle: %w", err)
@@ -1636,20 +1602,20 @@ func (s *recurringPaymentService) activateMandateFromPayment(
 	}
 
 	// Emit Meta pixel event for StartTrial
-	go s.registerStartTrialMetaEvent(recurringPayment, paymentAttempt, user)
+	s.async(func() { s.registerStartTrialMetaEvent(recurringPayment, paymentAttempt, user) })
 
 	// Emit PostHog event for recurring payment started
-	go s.sendPostHogRecurringPaymentStartedEvent(recurringPayment, paymentAttempt, user)
+	s.async(func() { s.sendPostHogRecurringPaymentStartedEvent(recurringPayment, paymentAttempt, user) })
 
 	// If cycle 0 amount equals MaxAmount, this is a real charge — also emit Purchase event
 	if paymentAttempt.Amount == recurringPayment.MaxAmount {
 		fmt.Printf("[activateMandateFromPayment] Cycle 0 amount equals MaxAmount (%d), emitting captured events\n", paymentAttempt.Amount)
 
 		// Emit Meta pixel event for Purchase
-		go s.registerPurchaseMetaEvent(recurringPayment, paymentAttempt, billingCycle)
+		s.async(func() { s.registerPurchaseMetaEvent(recurringPayment, paymentAttempt, billingCycle) })
 
 		// Emit PostHog event for recurring payment captured
-		go s.sendPostHogRecurringPaymentCapturedEvent(recurringPayment, paymentAttempt, user)
+		s.async(func() { s.sendPostHogRecurringPaymentCapturedEvent(recurringPayment, paymentAttempt, user) })
 	}
 
 	return nil
@@ -1685,7 +1651,7 @@ func (s *recurringPaymentService) RetryFailedBillingCycles() error {
 
 	fmt.Printf("[RetryFailedBillingCycles] Found %d recurring payments needing retry\n", len(recurringPayments))
 
-	processInParallel(recurringPayments, s.processPendingBillingCycleRetry, "RetryFailedBillingCycles")
+	parallel.ForEach(recurringPayments, s.processPendingBillingCycleRetry, "RetryFailedBillingCycles")
 	return nil
 }
 
@@ -1702,7 +1668,7 @@ func (s *recurringPaymentService) ProcessNewBillingCycles() error {
 
 	fmt.Printf("[SendPreDebitNotifications] Found %d recurring payments needing notification\n", len(recurringPayments))
 
-	processInParallel(recurringPayments, s.processNewBillingCycleForPayment, "ProcessNewBillingCycles")
+	parallel.ForEach(recurringPayments, s.processNewBillingCycleForPayment, "ProcessNewBillingCycles")
 	return nil
 }
 
@@ -1753,7 +1719,7 @@ func (s *recurringPaymentService) processPendingBillingCycleRetry(rp models.Recu
 	orderID, err := s.createRetryOrder(razorpayClient, &rp, bc, newChargeAttempts, user)
 	if err != nil {
 		errorInfo := extractRazorpayError(err)
-		return s.handleOrderCreationError(err, &rp, errorInfo.Code)
+		return s.handleOrderCreationError(err, &rp, bc, errorInfo.Code)
 	}
 
 	if err := s.createRetryDBRecords(bc, &rp, orderID, newChargeAttempts); err != nil {
@@ -1769,8 +1735,7 @@ func (s *recurringPaymentService) processPendingBillingCycleRetry(rp models.Recu
 // markBillingCycleAsFailed marks a billing cycle and recurring payment as failed
 func (s *recurringPaymentService) markBillingCycleAsFailed(bc *models.BillingCycle, rp *models.RecurringPayment) error {
 	tx := s.repo.BeginTransaction()
-	bc.Status = models.BillingCycleStatusFailed
-	rp.Status = models.RecurringPaymentStatusExpired
+	failCycleAndExpire(bc, rp)
 	if err := s.repo.UpdateBillingCycle(tx, bc); err != nil {
 		s.repo.RollbackTransaction(tx)
 		return fmt.Errorf("failed to update billing cycle: %w", err)
@@ -1821,7 +1786,9 @@ func (s *recurringPaymentService) createRetryOrder(
 	if err != nil {
 		// Emit PostHog event for order creation failure
 		errorInfo := extractRazorpayError(err)
-		go s.sendPostHogOrderCreationFailedEvent(rp, amount, extractRazorpayErrorCodeFromInfo(errorInfo), user)
+		s.async(func() {
+			s.sendPostHogOrderCreationFailedEvent(rp, amount, extractRazorpayErrorCodeFromInfo(errorInfo), user)
+		})
 		return "", err
 	}
 
@@ -1833,15 +1800,29 @@ func (s *recurringPaymentService) createRetryOrder(
 }
 
 // handleOrderCreationError handles errors during order creation
+// bc is the pending cycle being retried (nil when a new cycle was being created): when the token or mandate is dead
+// it is failed together with the recurring payment so it stops counting as an active period.
 func (s *recurringPaymentService) handleOrderCreationError(
 	err error,
 	rp *models.RecurringPayment,
+	bc *models.BillingCycle,
 	errorCode string,
 ) error {
 	if isTokenError(errorCode) || isMandateError(errorCode) {
 		rp.Status = models.RecurringPaymentStatusExpired
-		if updateErr := s.repo.UpdateRecurringPayment(nil, rp); updateErr != nil {
+		tx := s.repo.BeginTransaction()
+		if closePendingCycle(bc, models.BillingCycleStatusFailed) {
+			if updateErr := s.repo.UpdateBillingCycle(tx, bc); updateErr != nil {
+				s.repo.RollbackTransaction(tx)
+				return fmt.Errorf("token invalid, failed to update billing cycle: %w", updateErr)
+			}
+		}
+		if updateErr := s.repo.UpdateRecurringPayment(tx, rp); updateErr != nil {
+			s.repo.RollbackTransaction(tx)
 			return fmt.Errorf("token invalid, failed to update recurring payment: %w", updateErr)
+		}
+		if commitErr := s.repo.CommitTransaction(tx); commitErr != nil {
+			return fmt.Errorf("token invalid, failed to commit: %w", commitErr)
 		}
 		return fmt.Errorf("token invalid, marked as expired: %w", err)
 	}
@@ -1929,7 +1910,7 @@ func (s *recurringPaymentService) processNewBillingCycleForPayment(rp models.Rec
 	orderID, err := s.createNewCycleOrder(razorpayClient, &rp, nextCycleNumber, amount, debitAt, user)
 	if err != nil {
 		errorInfo := extractRazorpayError(err)
-		return s.handleOrderCreationError(err, &rp, errorInfo.Code)
+		return s.handleOrderCreationError(err, &rp, nil, errorInfo.Code)
 	}
 
 	if err := s.createNewCycleDBRecords(&rp, orderID, nextCycleNumber, amount, endAt, debitAt); err != nil {
@@ -1978,7 +1959,9 @@ func (s *recurringPaymentService) createNewCycleOrder(
 	if err != nil {
 		// Emit PostHog event for order creation failure
 		errorInfo := extractRazorpayError(err)
-		go s.sendPostHogOrderCreationFailedEvent(rp, amount, extractRazorpayErrorCodeFromInfo(errorInfo), user)
+		s.async(func() {
+			s.sendPostHogOrderCreationFailedEvent(rp, amount, extractRazorpayErrorCodeFromInfo(errorInfo), user)
+		})
 		return "", err
 	}
 
@@ -2054,7 +2037,7 @@ func (s *recurringPaymentService) ChargePendingPayments() error {
 
 	fmt.Printf("[ChargePendingPayments] Found %d pending payment attempts\n", len(paymentAttempts))
 
-	processInParallel(paymentAttempts, s.createRazorpayRecurringPayment, "ChargePendingPayments")
+	parallel.ForEach(paymentAttempts, s.createRazorpayRecurringPayment, "ChargePendingPayments")
 	return nil
 }
 
@@ -2076,7 +2059,7 @@ func (s *recurringPaymentService) createRazorpayRecurringPayment(pa models.Payme
 	}
 
 	if orderStatus, ok := order["status"].(string); ok && orderStatus == "paid" {
-		fmt.Printf("[createRazorpayRecurringPayment] Order %s already paid, updating records\n", derefString(pa.RazorpayOrderID))
+		fmt.Printf("[createRazorpayRecurringPayment] Order %s already paid, updating records\n", utils.Deref(pa.RazorpayOrderID))
 		// Extract payment_id from order for data completeness
 		if paymentID := extractPaymentIDFromOrder(order); paymentID != nil {
 			pa.RazorpayPaymentID = paymentID
@@ -2089,20 +2072,13 @@ func (s *recurringPaymentService) createRazorpayRecurringPayment(pa models.Payme
 		return nil
 	}
 
-	// Validate required user fields
-	if user.Email == nil || *user.Email == "" {
-		return errors.New("user email is required")
-	}
-	if user.CountryCode == nil || *user.CountryCode == "" {
-		return errors.New("user country_code is required")
-	}
-	if user.Phone == nil || *user.Phone == "" {
-		return errors.New("user phone is required")
+	email, contact, err := userContact(user)
+	if err != nil {
+		return err
 	}
 
-	contact := "+" + *user.CountryCode + *user.Phone
 	recurringData := map[string]interface{}{
-		"email":       *user.Email,
+		"email":       email,
 		"contact":     contact,
 		"amount":      pa.Amount,
 		"currency":    "INR",
@@ -2129,11 +2105,12 @@ func (s *recurringPaymentService) createRazorpayRecurringPayment(pa models.Payme
 		waitForRateLimit(s.paymentLimiter)
 		return razorpayClient.Payment.CreateRecurringPayment(recurringData, nil)
 	})
-	// payment, err := s.createRecurringPaymentDirectHTTP(config, recurringData)
 	if err != nil {
 		errorInfo := extractRazorpayError(err)
 		// Emit PostHog event for recurring payment creation failure
-		go s.sendPostHogRecurringPaymentCreationFailedEvent(recurringPayment, pa.Amount, user, extractRazorpayErrorCodeFromInfo(errorInfo))
+		s.async(func() {
+			s.sendPostHogRecurringPaymentCreationFailedEvent(recurringPayment, pa.Amount, user, extractRazorpayErrorCodeFromInfo(errorInfo))
+		})
 		return s.handleRecurringPaymentError(err, &pa, billingCycle, recurringPayment, errorInfo.Code, errorInfo.Description, user)
 	}
 
@@ -2160,59 +2137,11 @@ func (s *recurringPaymentService) createRazorpayRecurringPayment(pa models.Payme
 	}
 
 	fmt.Printf("[createRazorpayRecurringPayment] Created recurring payment: payment_id=%s, order_id=%s\n",
-		derefString(pa.RazorpayPaymentID),
-		derefString(pa.RazorpayOrderID),
+		utils.Deref(pa.RazorpayPaymentID),
+		utils.Deref(pa.RazorpayOrderID),
 	)
 
 	return nil
-}
-
-// createRecurringPaymentDirectHTTP makes a raw HTTP POST to Razorpay's create/recurring endpoint
-// to debug whether the 404 is from the SDK or the URL itself
-func (s *recurringPaymentService) createRecurringPaymentDirectHTTP(
-	config *clientModels.RazorpayConfig,
-	data map[string]interface{},
-) (map[string]interface{}, error) {
-	jsonBody, err := json.Marshal(data)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request body: %w", err)
-	}
-
-	fmt.Printf("[DEBUG createRecurringPaymentDirectHTTP] Payload: %s\n", string(jsonBody))
-
-	url := "https://api.razorpay.com/v1/payments/create/recurring"
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBody))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
-	}
-
-	req.SetBasicAuth(config.RazorpayKeyID, config.RazorpayKeySecret)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("HTTP request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	fmt.Printf("[DEBUG createRecurringPaymentDirectHTTP] Status: %d, Body: %s\n", resp.StatusCode, string(body))
-
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("failed to parse response JSON: %w", err)
-	}
-
-	return result, nil
 }
 
 // getChargeRelatedRecords fetches all records needed for charging
@@ -2267,17 +2196,21 @@ func (s *recurringPaymentService) handleRecurringPaymentError(
 
 	if isMandateCancelled {
 		// Emit PostHog event for recurring payment cancelled
-		go s.sendPostHogRecurringPaymentCancelledEvent(recurringPayment, pa.Amount, user)
+		s.async(func() { s.sendPostHogRecurringPaymentCancelledEvent(recurringPayment, pa.Amount, user) })
 		recurringPayment.Status = models.RecurringPaymentStatusCancelled
+		recurringPayment.NextChargeAt = nil
+		// the cycle can never be charged now: end it like the token.cancelled webhook does, or it keeps counting as an
+		// active period for the rest of its duration
+		closePendingCycle(billingCycle, models.BillingCycleStatusCancelled)
 		needsRPUpdate = true
 	} else if isTokenOrMandateError {
 		recurringPayment.Status = models.RecurringPaymentStatusExpired
+		closePendingCycle(billingCycle, models.BillingCycleStatusFailed)
 		needsRPUpdate = true
 	} else if billingCycle.CycleNumber > 0 {
 		// Generic error on a billing cycle: schedule retry or mark expired
 		if billingCycle.ChargeAttempts >= maxChargeAttempts {
-			billingCycle.Status = models.BillingCycleStatusFailed
-			recurringPayment.Status = models.RecurringPaymentStatusExpired
+			failCycleAndExpire(billingCycle, recurringPayment)
 			needsRPUpdate = true
 		} else {
 			scheduleRetry(billingCycle)
@@ -2301,6 +2234,14 @@ func (s *recurringPaymentService) handleRecurringPaymentError(
 		if updateErr := s.repo.UpdateRecurringPayment(tx, recurringPayment); updateErr != nil {
 			s.repo.RollbackTransaction(tx)
 			return fmt.Errorf("failed to update recurring payment: %w", updateErr)
+		}
+	}
+
+	if isMandateCancelled {
+		// EXPERIMENT:cancel-extend-6months (see extendLatestPaidCycleOnCancel)
+		if extendErr := s.extendLatestPaidCycleOnCancel(tx, recurringPayment); extendErr != nil {
+			s.repo.RollbackTransaction(tx)
+			return extendErr
 		}
 	}
 
@@ -2330,7 +2271,7 @@ func (s *recurringPaymentService) ReconcilePayments() error {
 
 	fmt.Printf("[ReconcilePayments] Found %d stale payment attempts\n", len(paymentAttempts))
 
-	processInParallel(paymentAttempts, s.reconcilePayment, "ReconcilePayments")
+	parallel.ForEach(paymentAttempts, s.reconcilePayment, "ReconcilePayments")
 	return nil
 }
 
@@ -2369,8 +2310,10 @@ func (s *recurringPaymentService) reconcileFromPaymentID(
 	billingCycle *models.BillingCycle,
 	recurringPayment *models.RecurringPayment,
 ) error {
-	waitForRateLimit(s.paymentLimiter)
-	payment, err := razorpayClient.Payment.Fetch(*pa.RazorpayPaymentID, nil, nil)
+	payment, err := callWithRetry("reconcileFromPaymentID/fetchPayment", func() (map[string]interface{}, error) {
+		waitForRateLimit(s.paymentLimiter)
+		return razorpayClient.Payment.Fetch(*pa.RazorpayPaymentID, nil, nil)
+	})
 	if err != nil {
 		return fmt.Errorf("failed to fetch payment: %w", err)
 	}
@@ -2448,6 +2391,25 @@ func (s *recurringPaymentService) verifySignature(message, signature, keySecret 
 	return hmac.Equal([]byte(signature), []byte(expectedMAC))
 }
 
+// checkWebhookSignature returns an error unless signature is the valid HMAC of payload under config's webhook secret.
+func (s *recurringPaymentService) checkWebhookSignature(config *clientModels.RazorpayConfig, payload []byte, signature string) error {
+	if !s.verifyWebhookSignature(payload, signature, config.RazorpayWebhookSecret) {
+		fmt.Printf("[Webhook ERROR] Signature verification failed\n")
+		return errors.New("invalid webhook signature")
+	}
+	fmt.Printf("[Webhook] Signature verified successfully\n")
+	return nil
+}
+
+// verifyWebhookForApp loads the app's Razorpay config and checks the webhook signature against its secret.
+func (s *recurringPaymentService) verifyWebhookForApp(appName string, payload []byte, signature string) error {
+	config, err := s.getConfig(appName)
+	if err != nil {
+		return fmt.Errorf("failed to get config: %w", err)
+	}
+	return s.checkWebhookSignature(config, payload, signature)
+}
+
 // verifyWebhookSignature verifies webhook signature
 func (s *recurringPaymentService) verifyWebhookSignature(payload []byte, signature, webhookSecret string) bool {
 	mac := hmac.New(sha256.New, []byte(webhookSecret))
@@ -2466,13 +2428,9 @@ func (s *recurringPaymentService) calculateNextChargeDate(rp models.RecurringPay
 	}
 
 	switch rp.Frequency {
-	case "daily":
-		return baseTime.AddDate(0, 0, 1)
 	case "weekly":
 		return baseTime.AddDate(0, 0, 7)
 	case "fortnightly":
-		return baseTime.AddDate(0, 0, 15)
-	case "bimonthly":
 		return baseTime.AddDate(0, 0, 15)
 	case "monthly":
 		return baseTime.AddDate(0, 1, 0)
@@ -2489,176 +2447,12 @@ func (s *recurringPaymentService) calculateNextChargeDate(rp models.RecurringPay
 
 // ==================== Meta Dataset Events ====================
 
-// metaEventParams contains parameters for sending a Meta event
-type metaEventParams struct {
-	eventName   string
-	contentName string
-	eventID     string // ID used for deduplication
-}
-
-// getMetaConfig fetches and validates the Meta dataset config for an app
-func (s *recurringPaymentService) getMetaConfig(appName string) (*metaDatasetModels.MetaDatasetConfig, bool) {
-	env := utils.GetEnv("GO_ENV", "local")
-	metaConfig, err := s.metaDatasetRepo.FindByAppNameAndEnv(appName, env)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			fmt.Printf("[Meta Dataset] No meta dataset config found for app: %s, environment: %s. Skipping event.\n", appName, env)
-			sentry.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag("app_name", appName)
-				sentry.CaptureException(fmt.Errorf("[Meta Dataset] no config found for app %s, env %s", appName, env))
-			})
-		} else {
-			fmt.Printf("[Meta Dataset ERROR] Failed to get meta dataset config: %v\n", err)
-			sentry.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag("app_name", appName)
-				sentry.CaptureException(fmt.Errorf("[Meta Dataset] failed to get config for app %s: %w", appName, err))
-			})
-		}
-		return nil, false
+// metaEventFor describes a payment milestone of a recurring payment for Meta (INR).
+func metaEventFor(recurringPayment *models.RecurringPayment, amountPaise int64, name, contentName string) paymentanalytics.MetaEvent {
+	return paymentanalytics.MetaEvent{
+		UserID: recurringPayment.UserID, AppName: recurringPayment.AppName, Currency: "INR", AmountPaise: amountPaise,
+		Name: name, ContentName: contentName, EntityTag: "recurring_payment_id", EntityID: recurringPayment.ID.String(),
 	}
-
-	if !metaConfig.IsActive {
-		fmt.Printf("[Meta Dataset] Meta dataset config is inactive for app: %s. Skipping event.\n", appName)
-		sentry.WithScope(func(scope *sentry.Scope) {
-			scope.SetTag("app_name", appName)
-			sentry.CaptureException(fmt.Errorf("[Meta Dataset] config is inactive for app: %s, env: %s", appName, env))
-		})
-		return nil, false
-	}
-
-	if metaConfig.DatasetID == "" {
-		fmt.Printf("[Meta Dataset ERROR] dataset_id is empty for app: %s, environment: %s\n", appName, env)
-		sentry.WithScope(func(scope *sentry.Scope) {
-			scope.SetTag("app_name", appName)
-			sentry.CaptureException(fmt.Errorf("[Meta Dataset] dataset_id is empty for app: %s, env: %s", appName, env))
-		})
-		return nil, false
-	}
-
-	return metaConfig, true
-}
-
-// derefString safely dereferences a *string, returning empty string if nil.
-func derefString(s *string) string {
-	if s != nil {
-		return *s
-	}
-	return ""
-}
-
-// getUserInfo retrieves the user's phone and app_data from user metadata.
-// Returns phone string and app_data from user metadata (or nil if not available).
-func (s *recurringPaymentService) getUserInfo(userID uuid.UUID) (string, *notification.AppData) {
-	user, err := s.userRepo.FindByID(userID)
-	if err != nil {
-		fmt.Printf("[Meta Dataset ERROR] Failed to find user for phone hash: %v\n", err)
-		sentry.WithScope(func(scope *sentry.Scope) {
-			scope.SetTag("app_name", "recurring_payment")
-			scope.SetTag("user_id", userID.String())
-			sentry.CaptureException(fmt.Errorf("[Meta Dataset] failed to find user %s for phone hash: %w", userID, err))
-		})
-		return "", nil
-	}
-
-	var phone string
-	if user.CountryCode != nil && user.Phone != nil {
-		phone = *user.CountryCode + *user.Phone
-	}
-
-	appData := notification.AppDataFromUserMetadata(user.Metadata)
-	return phone, &appData
-}
-
-// sendMetaEvent sends a Meta Conversions API event
-func (s *recurringPaymentService) sendMetaEvent(
-	recurringPayment *models.RecurringPayment,
-	amount int64,
-	params metaEventParams,
-	metaConfig *metaDatasetModels.MetaDatasetConfig,
-	phone string,
-	appData *notification.AppData,
-) {
-	value := float64(amount) / 100.0
-
-	eventData := notification.NewAppEventData(notification.MetaEventParams{
-		DatasetID:    metaConfig.DatasetID,
-		AccessToken:  metaConfig.AccessToken,
-		EventName:    params.eventName,
-		ActionSource: "app",
-		Phone:        phone,
-		UserID:       recurringPayment.UserID.String(),
-		Currency:     "INR",
-		Value:        value,
-		ContentName:  params.contentName,
-		ContentID:    params.eventID,
-		DedupSource:  params.eventID,
-		EventID:      params.eventID,
-		AppData:      appData,
-	})
-
-	if err := s.metaDatasetClient.SendEvent(eventData); err != nil {
-		fmt.Printf("[Meta Dataset ERROR] Failed to send %s event: %v\n", params.eventName, err)
-		sentry.WithScope(func(scope *sentry.Scope) {
-			scope.SetTag("app_name", recurringPayment.AppName)
-			scope.SetTag("recurring_payment_id", recurringPayment.ID.String())
-			scope.SetTag("event_name", params.eventName)
-			sentry.CaptureException(fmt.Errorf("[Meta Dataset] failed to send %s event for recurring_payment %s: %w", params.eventName, recurringPayment.ID, err))
-		})
-		return
-	}
-
-	fmt.Printf("[Meta Dataset] Successfully sent %s event for recurring_payment %s (%.2f INR) to dataset_id %s\n",
-		params.eventName, recurringPayment.ID, value, metaConfig.DatasetID)
-}
-
-// sendMetaDatasetStartTrialEvent sends StartTrial event to Meta CAPI
-func (s *recurringPaymentService) sendMetaDatasetStartTrialEvent(
-	recurringPayment *models.RecurringPayment,
-	paymentAttempt *models.PaymentAttempt,
-	user *userModels.User,
-	eventID uuid.UUID,
-) {
-	fmt.Printf("[Meta Dataset] Processing StartTrial event for recurring_payment: %s\n", recurringPayment.ID)
-
-	metaConfig, ok := s.getMetaConfig(recurringPayment.AppName)
-	if !ok {
-		return
-	}
-
-	var phone string
-	if user.CountryCode != nil && user.Phone != nil {
-		phone = *user.CountryCode + *user.Phone
-	}
-	appData := notification.AppDataFromUserMetadata(user.Metadata)
-
-	s.sendMetaEvent(recurringPayment, paymentAttempt.Amount, metaEventParams{
-		eventName:   "StartTrial",
-		contentName: fmt.Sprintf("%s Recurring Payment", recurringPayment.AppName),
-		eventID:     eventID.String(),
-	}, metaConfig, phone, &appData)
-}
-
-// sendMetaDatasetPurchaseEvent sends Purchase event to Meta CAPI
-func (s *recurringPaymentService) sendMetaDatasetPurchaseEvent(
-	recurringPayment *models.RecurringPayment,
-	paymentAttempt *models.PaymentAttempt,
-	billingCycle *models.BillingCycle,
-	eventID uuid.UUID,
-) {
-	fmt.Printf("[Meta Dataset] Processing Purchase event for recurring_payment: %s\n", recurringPayment.ID)
-
-	metaConfig, ok := s.getMetaConfig(recurringPayment.AppName)
-	if !ok {
-		return
-	}
-
-	phone, appData := s.getUserInfo(recurringPayment.UserID)
-
-	s.sendMetaEvent(recurringPayment, paymentAttempt.Amount, metaEventParams{
-		eventName:   "Purchase",
-		contentName: fmt.Sprintf("%s Recurring Payment - Cycle %d", recurringPayment.AppName, billingCycle.CycleNumber),
-		eventID:     eventID.String(),
-	}, metaConfig, phone, appData)
 }
 
 // registerStartTrialMetaEvent creates a StartTrial meta event and sends it to Meta CAPI
@@ -2667,133 +2461,36 @@ func (s *recurringPaymentService) registerStartTrialMetaEvent(
 	paymentAttempt *models.PaymentAttempt,
 	user *userModels.User,
 ) {
-	value := float64(paymentAttempt.Amount) / 100.0
-	event, err := s.metaEventService.CreateMetaEvent(nil, recurringPayment.UserID, recurringPayment.AppName, "StartTrial", map[string]interface{}{
-		"value":    value,
-		"currency": "INR",
-	})
-	if err != nil {
-		fmt.Printf("[Meta Event ERROR] Failed to create StartTrial meta event: %v\n", err)
-		return
-	}
-	s.sendMetaDatasetStartTrialEvent(recurringPayment, paymentAttempt, user, event.ID)
+	s.meta.Publish(metaEventFor(recurringPayment, paymentAttempt.Amount, "StartTrial", fmt.Sprintf("%s Recurring Payment", recurringPayment.AppName)), user)
 }
 
-// registerPurchaseMetaEvent creates a Purchase meta event and sends it to Meta CAPI
+// registerPurchaseMetaEvent creates a Purchase meta event and sends it to Meta CAPI (the user is looked up)
 func (s *recurringPaymentService) registerPurchaseMetaEvent(
 	recurringPayment *models.RecurringPayment,
 	paymentAttempt *models.PaymentAttempt,
 	billingCycle *models.BillingCycle,
 ) {
-	value := float64(paymentAttempt.Amount) / 100.0
-	event, err := s.metaEventService.CreateMetaEvent(nil, recurringPayment.UserID, recurringPayment.AppName, "Purchase", map[string]interface{}{
-		"value":    value,
-		"currency": "INR",
-	})
-	if err != nil {
-		fmt.Printf("[Meta Event ERROR] Failed to create Purchase meta event: %v\n", err)
-		return
-	}
-	s.sendMetaDatasetPurchaseEvent(recurringPayment, paymentAttempt, billingCycle, event.ID)
+	s.meta.Publish(metaEventFor(recurringPayment, paymentAttempt.Amount, "Purchase",
+		fmt.Sprintf("%s Recurring Payment - Cycle %d", recurringPayment.AppName, billingCycle.CycleNumber)), nil)
 }
 
 // ==================== PostHog Analytics Events ====================
 
-const (
-	// PostHog event names
-	PostHogEventTrialStarted                   = "TrialStarted"
-	PostHogEventSubscriptionCharged            = "SubscriptionCharged"
-	PostHogEventRecurringPaymentFailed         = "RecurringPaymentFailed"
-	PostHogEventRecurringPaymentCreationFailed = "RecurringPaymentCreationFailed"
-	PostHogEventSubscriptionCancelled          = "SubscriptionCancelled"
-	PostHogEventOrderCreationFailed            = "OrderCreationFailed"
-)
-
-// getPostHogConfig fetches and validates the PostHog config for an app
-func (s *recurringPaymentService) getPostHogConfig(appName string) (*posthogModels.PostHogConfig, bool) {
-	env := utils.GetEnv("GO_ENV", "local")
-	config, err := s.posthogConfigRepo.FindByAppNameAndEnv(appName, env)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			fmt.Printf("[PostHog] No config found for app: %s, environment: %s. Skipping event.\n", appName, env)
-			sentry.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag("app_name", appName)
-				sentry.CaptureException(fmt.Errorf("[PostHog] no config found for app %s, env %s", appName, env))
-			})
-		} else {
-			fmt.Printf("[PostHog ERROR] Failed to get config: %v\n", err)
-			sentry.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag("app_name", appName)
-				sentry.CaptureException(fmt.Errorf("[PostHog] failed to get config for app %s: %w", appName, err))
-			})
-		}
-		return nil, false
-	}
-
-	if !config.IsActive {
-		fmt.Printf("[PostHog] Config is inactive for app: %s. Skipping event.\n", appName)
-		sentry.WithScope(func(scope *sentry.Scope) {
-			scope.SetTag("app_name", appName)
-			sentry.CaptureException(fmt.Errorf("[PostHog] config is inactive for app: %s, env: %s", appName, env))
-		})
-		return nil, false
-	}
-
-	return config, true
-}
-
-// extractStateAndLanguageCode extracts state_id and language_code from user metadata for DailyStoryApp
-func extractStateAndLanguageCode(user *userModels.User, appName string) (stateID *string, languageCode *string) {
-	if appName != constants.AppNameDailyStory || user == nil {
-		return nil, nil
-	}
-
-	if user.Metadata != nil {
-		if stateIDVal, ok := user.Metadata["state_id"].(string); ok && stateIDVal != "" {
-			stateID = &stateIDVal
-		}
-		if languageCodeVal, ok := user.Metadata["language_code"].(string); ok && languageCodeVal != "" {
-			languageCode = &languageCodeVal
-		}
-	}
-	return stateID, languageCode
-}
-
-// sendPostHogEvent sends a PostHog analytics event
-func (s *recurringPaymentService) sendPostHogEvent(
+// sendRecurringPaymentPostHogEvent is the shared body of the recurring-payment PostHog events: it logs, converts the
+// amount from paise to rupees and sends the event.
+func (s *recurringPaymentService) sendRecurringPaymentPostHogEvent(
 	eventName string,
-	userID uuid.UUID,
-	appName string,
-	amount float64,
-	stateID *string,
-	languageCode *string,
+	recurringPayment *models.RecurringPayment,
+	user *userModels.User,
+	amountPaise int64,
 	errorCode *string,
 ) {
-	config, ok := s.getPostHogConfig(appName)
-	if !ok {
-		return
-	}
+	fmt.Printf("[PostHog] Processing %s event for recurring_payment: %s\n", eventName, recurringPayment.ID)
 
-	props := analytics.RecurringPaymentEventProperties{
-		UserID:       userID,
-		AppName:      appName,
-		Amount:       amount,
-		StateID:      stateID,
-		LanguageCode: languageCode,
-		ErrorCode:    errorCode,
-	}
-
-	go func() {
-		if err := s.posthogClient.SendEvent(config.Host, config.APIKey, eventName, userID.String(), props.ToProperties()); err != nil {
-			fmt.Printf("[PostHog ERROR] Failed to send %s event: %v\n", eventName, err)
-			sentry.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag("app_name", appName)
-				scope.SetTag("event_name", eventName)
-				scope.SetTag("user_id", userID.String())
-				sentry.CaptureException(fmt.Errorf("[PostHog] failed to send %s event for user %s: %w", eventName, userID, err))
-			})
-		}
-	}()
+	s.posthog.Publish(paymentanalytics.PostHogEvent{
+		Name: eventName, UserID: recurringPayment.UserID, AppName: recurringPayment.AppName, AmountPaise: amountPaise, ErrorCode: errorCode,
+		EntityTag: "recurring_payment_id", EntityID: recurringPayment.ID.String(),
+	}, user)
 }
 
 // sendPostHogRecurringPaymentStartedEvent sends TrialStarted event to PostHog
@@ -2802,20 +2499,7 @@ func (s *recurringPaymentService) sendPostHogRecurringPaymentStartedEvent(
 	paymentAttempt *models.PaymentAttempt,
 	user *userModels.User,
 ) {
-	fmt.Printf("[PostHog] Processing TrialStarted event for recurring_payment: %s\n", recurringPayment.ID)
-
-	stateID, languageCode := extractStateAndLanguageCode(user, recurringPayment.AppName)
-	amount := float64(paymentAttempt.Amount) / 100.0
-
-	s.sendPostHogEvent(
-		PostHogEventTrialStarted,
-		recurringPayment.UserID,
-		recurringPayment.AppName,
-		amount,
-		stateID,
-		languageCode,
-		nil,
-	)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventTrialStarted, recurringPayment, user, paymentAttempt.Amount, nil)
 }
 
 // sendPostHogRecurringPaymentCapturedEvent sends SubscriptionCharged event to PostHog
@@ -2824,20 +2508,7 @@ func (s *recurringPaymentService) sendPostHogRecurringPaymentCapturedEvent(
 	paymentAttempt *models.PaymentAttempt,
 	user *userModels.User,
 ) {
-	fmt.Printf("[PostHog] Processing SubscriptionCharged event for recurring_payment: %s\n", recurringPayment.ID)
-
-	stateID, languageCode := extractStateAndLanguageCode(user, recurringPayment.AppName)
-	amount := float64(paymentAttempt.Amount) / 100.0
-
-	s.sendPostHogEvent(
-		PostHogEventSubscriptionCharged,
-		recurringPayment.UserID,
-		recurringPayment.AppName,
-		amount,
-		stateID,
-		languageCode,
-		nil,
-	)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventSubscriptionCharged, recurringPayment, user, paymentAttempt.Amount, nil)
 }
 
 // sendPostHogRecurringPaymentFailedEvent sends RecurringPaymentFailed event to PostHog
@@ -2846,25 +2517,11 @@ func (s *recurringPaymentService) sendPostHogRecurringPaymentFailedEvent(
 	paymentAttempt *models.PaymentAttempt,
 	user *userModels.User,
 ) {
-	fmt.Printf("[PostHog] Processing RecurringPaymentFailed event for recurring_payment: %s\n", recurringPayment.ID)
-
-	stateID, languageCode := extractStateAndLanguageCode(user, recurringPayment.AppName)
-	amount := float64(paymentAttempt.Amount) / 100.0
-
 	var errorCode *string
 	if paymentAttempt.ErrorCode != "" {
 		errorCode = &paymentAttempt.ErrorCode
 	}
-
-	s.sendPostHogEvent(
-		PostHogEventRecurringPaymentFailed,
-		recurringPayment.UserID,
-		recurringPayment.AppName,
-		amount,
-		stateID,
-		languageCode,
-		errorCode,
-	)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventRecurringPaymentFailed, recurringPayment, user, paymentAttempt.Amount, errorCode)
 }
 
 // sendPostHogRecurringPaymentCreationFailedEvent sends RecurringPaymentCreationFailed event to PostHog
@@ -2874,42 +2531,16 @@ func (s *recurringPaymentService) sendPostHogRecurringPaymentCreationFailedEvent
 	user *userModels.User,
 	errorCode *string,
 ) {
-	fmt.Printf("[PostHog] Processing RecurringPaymentCreationFailed event for recurring_payment: %s\n", recurringPayment.ID)
-
-	stateID, languageCode := extractStateAndLanguageCode(user, recurringPayment.AppName)
-	amountInr := float64(amount) / 100.0
-
-	s.sendPostHogEvent(
-		PostHogEventRecurringPaymentCreationFailed,
-		recurringPayment.UserID,
-		recurringPayment.AppName,
-		amountInr,
-		stateID,
-		languageCode,
-		errorCode,
-	)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventRecurringPaymentCreationFailed, recurringPayment, user, amount, errorCode)
 }
 
-// sendPostHogRecurringPaymentCancelledEvent sends SubscriptionCancelled event to PostHog
+// sendPostHogRecurringPaymentCancelledEvent sends SubscriptionCancelled event to PostHog (no error code)
 func (s *recurringPaymentService) sendPostHogRecurringPaymentCancelledEvent(
 	recurringPayment *models.RecurringPayment,
 	amount int64,
 	user *userModels.User,
 ) {
-	fmt.Printf("[PostHog] Processing SubscriptionCancelled event for recurring_payment: %s\n", recurringPayment.ID)
-
-	stateID, languageCode := extractStateAndLanguageCode(user, recurringPayment.AppName)
-	amountInr := float64(amount) / 100.0
-
-	s.sendPostHogEvent(
-		PostHogEventSubscriptionCancelled,
-		recurringPayment.UserID,
-		recurringPayment.AppName,
-		amountInr,
-		stateID,
-		languageCode,
-		nil, // no error code for cancelled event
-	)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventSubscriptionCancelled, recurringPayment, user, amount, nil)
 }
 
 // sendPostHogOrderCreationFailedEvent sends ORDER_CREATION_FAILED event to PostHog
@@ -2919,36 +2550,7 @@ func (s *recurringPaymentService) sendPostHogOrderCreationFailedEvent(
 	errorCode *string,
 	user *userModels.User,
 ) {
-	fmt.Printf("[PostHog] Processing ORDER_CREATION_FAILED event for recurring_payment: %s\n", recurringPayment.ID)
-
-	stateID, languageCode := extractStateAndLanguageCode(user, recurringPayment.AppName)
-	amountInr := float64(amount) / 100.0
-
-	config, ok := s.getPostHogConfig(recurringPayment.AppName)
-	if !ok {
-		return
-	}
-
-	props := analytics.OrderCreationFailedProperties{
-		UserID:       recurringPayment.UserID,
-		AppName:      recurringPayment.AppName,
-		Amount:       amountInr,
-		StateID:      stateID,
-		LanguageCode: languageCode,
-		ErrorCode:    errorCode,
-	}
-
-	go func() {
-		if err := s.posthogClient.SendEvent(config.Host, config.APIKey, PostHogEventOrderCreationFailed, recurringPayment.UserID.String(), props.ToProperties()); err != nil {
-			fmt.Printf("[PostHog ERROR] Failed to send OrderCreationFailed event: %v\n", err)
-			sentry.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag("app_name", recurringPayment.AppName)
-				scope.SetTag("recurring_payment_id", recurringPayment.ID.String())
-				scope.SetTag("event_name", PostHogEventOrderCreationFailed)
-				sentry.CaptureException(fmt.Errorf("[PostHog] failed to send %s event for recurring_payment %s: %w", PostHogEventOrderCreationFailed, recurringPayment.ID, err))
-			})
-		}
-	}()
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventOrderCreationFailed, recurringPayment, user, amount, errorCode)
 }
 
 // ==================== One-Time Payment ====================
@@ -2961,13 +2563,9 @@ func (s *recurringPaymentService) CreateOneTimePaymentOrder(req models.CreateOne
 		return nil, fmt.Errorf("failed to find user: %w", err)
 	}
 
-	config, err := s.getConfig(req.AppName)
+	config, err := s.activeConfig(req.AppName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find razorpay config: %w", err)
-	}
-
-	if !config.IsActive {
-		return nil, errors.New("razorpay config is not active")
+		return nil, err
 	}
 
 	razorpayClient := s.getRazorpayClient(config)
@@ -3031,23 +2629,14 @@ func (s *recurringPaymentService) CreateOneTimePaymentLink(req models.CreateOneT
 		return nil, fmt.Errorf("failed to find user: %w", err)
 	}
 
-	if user.Email == nil || *user.Email == "" {
-		return nil, errors.New("user email is required")
-	}
-	if user.CountryCode == nil || *user.CountryCode == "" {
-		return nil, errors.New("user country_code is required")
-	}
-	if user.Phone == nil || *user.Phone == "" {
-		return nil, errors.New("user phone is required")
-	}
-
-	config, err := s.getConfig(req.AppName)
+	email, contact, err := userContact(user)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find razorpay config: %w", err)
+		return nil, err
 	}
 
-	if !config.IsActive {
-		return nil, errors.New("razorpay config is not active")
+	config, err := s.activeConfig(req.AppName)
+	if err != nil {
+		return nil, err
 	}
 
 	razorpayClient := s.getRazorpayClient(config)
@@ -3057,13 +2646,12 @@ func (s *recurringPaymentService) CreateOneTimePaymentLink(req models.CreateOneT
 		return nil, err
 	}
 
-	contact := "+" + *user.CountryCode + *user.Phone
 	linkData := map[string]interface{}{
 		"amount":      req.Amount,
 		"currency":    "INR",
 		"description": "One-time Payment",
 		"customer": map[string]interface{}{
-			"email":   *user.Email,
+			"email":   email,
 			"contact": contact,
 		},
 		"expire_by": time.Now().UTC().Add(24 * time.Hour).Unix(),
@@ -3112,27 +2700,9 @@ func (s *recurringPaymentService) CreateOneTimePaymentLink(req models.CreateOneT
 // VerifyOneTimePayment verifies the payment from in-app one-time checkout and activates the record.
 // Unlike VerifyAuthorizationPayment, no token_id extraction is attempted.
 func (s *recurringPaymentService) VerifyOneTimePayment(req models.VerifyOneTimePaymentRequest) (*models.RecurringPaymentResponse, error) {
-	paymentAttempt, err := s.repo.FindPaymentAttemptByOrderID(req.RazorpayOrderID)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errors.New("payment attempt not found")
-		}
-		return nil, err
-	}
-
-	billingCycle, recurringPayment, config, err := s.getPaymentRelatedRecords(paymentAttempt.BillingCycleID)
+	paymentAttempt, billingCycle, recurringPayment, payment, err := s.verifyCheckoutPayment(req.RazorpayOrderID, req.RazorpayPaymentID, req.RazorpaySignature)
 	if err != nil {
 		return nil, err
-	}
-
-	if !s.verifySignature(req.RazorpayOrderID+"|"+req.RazorpayPaymentID, req.RazorpaySignature, config.RazorpayKeySecret) {
-		return nil, errors.New("invalid signature")
-	}
-
-	razorpayClient := s.getRazorpayClient(config)
-	payment, err := razorpayClient.Payment.Fetch(req.RazorpayPaymentID, nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch payment: %w", err)
 	}
 
 	if err := s.activateOneTimePayment(payment, paymentAttempt, billingCycle, recurringPayment); err != nil {
@@ -3171,8 +2741,8 @@ func (s *recurringPaymentService) activateOneTimePayment(
 		return err
 	}
 
-	go s.registerPurchaseMetaEvent(recurringPayment, paymentAttempt, billingCycle)
-	go s.sendPostHogRecurringPaymentCapturedEvent(recurringPayment, paymentAttempt, user)
+	s.async(func() { s.registerPurchaseMetaEvent(recurringPayment, paymentAttempt, billingCycle) })
+	s.async(func() { s.sendPostHogRecurringPaymentCapturedEvent(recurringPayment, paymentAttempt, user) })
 
 	return nil
 }

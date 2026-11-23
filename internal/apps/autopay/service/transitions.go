@@ -6,6 +6,7 @@ import (
 
 	"go-backend/internal/apps/autopay/gateway"
 	"go-backend/internal/apps/autopay/models"
+	"go-backend/internal/common/billingwindow"
 	"go-backend/pkg/utils"
 )
 
@@ -63,7 +64,7 @@ type Failure struct {
 	Category    models.FailureCategory
 	Code        string
 	Description string
-	// Counts says whether the attempt counts toward the 9 per cycle and the reduced-amount ladder. Customer/bank
+	// Counts says whether the attempt counts toward the cycle's attempt limit and the reduced-amount ladder. Customer/bank
 	// failures count; gateway_unavailable does not.
 	Counts bool
 	// MandateDead: the mandate itself is unusable (revoked, closed account): cancel it instead of retrying. Decided
@@ -165,8 +166,10 @@ func (e *Engine) OnChargeSucceeded(s State, laterAttemptExists bool) Effects {
 	return fx
 }
 
-// scheduleNextCharge sets the mandate's next billing date after a paid cycle. A yearly plan that only succeeded on
-// a retry gets a shorter tenure.
+// scheduleNextCharge sets the mandate's next billing date after a paid cycle. A plan longer than a month that only
+// succeeded on a retry gets a shorter tenure (see ShortenedTenureDays); a monthly plan never does. It returns a
+// non-empty alert (for a human) when the date cannot be computed, or when it is already so far in the past that the
+// notify crons will never pick the mandate up again (see the check below).
 func (e *Engine) scheduleNextCharge(m *models.AutopayMandate, c *models.AutopayBillingCycle, a *models.AutopayChargeAttempt, now time.Time) string {
 	base := now
 	if m.NextChargeDueAt != nil {
@@ -176,11 +179,20 @@ func (e *Engine) scheduleNextCharge(m *models.AutopayMandate, c *models.AutopayB
 	if err != nil {
 		return err.Error()
 	}
-	if m.BillingFrequency == "yearly" && a.AttemptNumber > 1 && a.CountsTowardAttemptLimit {
-		next = c.StartAt.AddDate(0, ActualTenureMonths(a.AttemptNumber), 0).UTC()
+	if days, shortened := ShortenedTenureDays(m.BillingFrequency, a.AttemptNumber, a.CountsTowardAttemptLimit); shortened {
+		next = c.StartAt.AddDate(0, 0, days).UTC()
 		c.EndAt = &next
 	}
 	m.NextChargeDueAt = &next
+	// A success recorded very late (the webhook was missed and the sync could not settle it for days, or the debit sat
+	// pending at the bank) can leave the next billing date behind the notify crons' window (billingwindow.Bounds): the
+	// mandate would stay active but never be notified or billed again, silently. The date is kept as computed; a human
+	// has to move next_charge_due_at to a future date. The shorter the tenure (a late retry attempt), the less lateness
+	// it takes.
+	if windowStart, _ := billingwindow.Bounds(now); next.Before(windowStart) {
+		return fmt.Sprintf("autopay mandate %s: attempt %s (cycle %s, attempt %d) was recorded so late that the next billing date %s is already before the notify window (%s): the notify crons will never pick this mandate up again, so it will stop billing. Set next_charge_due_at to a future date by hand",
+			m.ID, a.MerchantPaymentID, c.ID, a.AttemptNumber, next.Format(time.RFC3339), windowStart.Format(time.RFC3339))
+	}
 	return ""
 }
 
@@ -216,14 +228,14 @@ func (e *Engine) OnChargeFailed(s State, f Failure) Effects {
 	case f.MandateDead:
 		fx.MandateCancelled = e.cancelMandate(m, c)
 	case !f.Counts:
-		// Gateway-side failure: does not use up one of the 9 and does not reduce the next amount. The replacement
+		// Gateway-side failure: does not use up one of the counted attempts and does not reduce the next amount. The replacement
 		// attempt reuses the number and is created by the next notify run.
 		a.CountsTowardAttemptLimit = false
 		if c.CountedChargeAttempts > 0 {
 			c.CountedChargeAttempts--
 		}
 		c.NextChargeAttemptAt = &now
-	case c.CountedChargeAttempts >= e.Policy.MaxCountedChargeAttemptsPerBillingCycle:
+	case c.CountedChargeAttempts >= e.Policy.MaxCountedAttempts(c):
 		e.failAllAttempts(m, c)
 	default:
 		next := e.Policy.NextRetryAt(c.StartAt, c.CountedChargeAttempts)

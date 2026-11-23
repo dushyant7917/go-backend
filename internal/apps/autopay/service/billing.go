@@ -10,6 +10,7 @@ import (
 	"go-backend/internal/apps/autopay/models"
 	"go-backend/internal/apps/autopay/ratelimit"
 	"go-backend/internal/common/billingwindow"
+	"go-backend/internal/common/parallel"
 	"go-backend/pkg/utils"
 
 	"github.com/google/uuid"
@@ -45,7 +46,7 @@ func (s *Service) notifyInWindow(
 			return fmt.Errorf("find mandates: %w", err)
 		}
 		fmt.Printf("[%s] config %s: %d mandates\n", name, rg.Config.ID, len(ms))
-		processInParallel(ms, func(m models.AutopayMandate) error { return handle(ctx, rg, m) }, name)
+		parallel.ForEach(ms, func(m models.AutopayMandate) error { return handle(ctx, rg, m) }, name)
 		return nil
 	})
 }
@@ -138,7 +139,7 @@ func (s *Service) createRetryAttempt(mandateID uuid.UUID) (uuid.UUID, error) {
 		if m.Status != models.MandateStatusActive || cycle == nil || cycle.CycleNumber < 1 || cycle.Status != models.BillingCycleStatusAwaitingPayment {
 			return nil
 		}
-		if cycle.CountedChargeAttempts >= s.engine.Policy.MaxCountedChargeAttemptsPerBillingCycle {
+		if cycle.CountedChargeAttempts >= s.engine.Policy.MaxCountedAttempts(cycle) {
 			s.engine.failAllAttempts(m, cycle)
 			if err := s.repo.UpdateBillingCycle(tx, cycle); err != nil {
 				return err
@@ -273,7 +274,7 @@ func (s *Service) DebitNotifiedAttempts(ctx context.Context) error {
 			return fmt.Errorf("find attempts ready for debit: %w", err)
 		}
 		fmt.Printf("[autopay_debit_notified_attempts] config %s: %d attempts\n", rg.Config.ID, len(as))
-		processInParallel(as, func(a models.AutopayChargeAttempt) error { return s.debitAttempt(ctx, rg, a) }, "autopay_debit_notified_attempts")
+		parallel.ForEach(as, func(a models.AutopayChargeAttempt) error { return s.debitAttempt(ctx, rg, a) }, "autopay_debit_notified_attempts")
 		return nil
 	})
 }
@@ -293,7 +294,7 @@ func (s *Service) debitAttempt(ctx context.Context, rg *ResolvedGateway, a model
 
 	// An order-per-attempt gateway debits the order its notification created. An attempt without one cannot be matched
 	// at the gateway, so it is not claimed or sent: it stays notification_delivered and a human is told.
-	if rg.Gateway.Capabilities().ChargeAttemptIdentity == gateway.OrderPerChargeAttempt && deref(a.GatewayOrderID) == "" {
+	if rg.Gateway.Capabilities().ChargeAttemptIdentity == gateway.OrderPerChargeAttempt && utils.Deref(a.GatewayOrderID) == "" {
 		alert(fmt.Sprintf("autopay attempt %s has a delivered notification but no %s order id: not debited", a.MerchantPaymentID, rg.Config.Gateway))
 		return nil
 	}
@@ -407,7 +408,7 @@ func (s *Service) temporaryRejection(st State, code, description string) Effects
 }
 
 // gatewayUnavailable handles a gateway-side failure: below the limit the claim is released for the next debit run;
-// at the limit the attempt fails as gateway_unavailable and does NOT count toward the 9 or reduce the amount.
+// at the limit the attempt fails as gateway_unavailable and does NOT count toward the cycle's attempt limit or reduce the amount.
 func (s *Service) gatewayUnavailable(st State, code, description string) Effects {
 	a := st.Attempt
 	a.DebitGatewayUnavailableRetryCount++
@@ -436,9 +437,7 @@ func (s *Service) ensureMandateLive(ctx context.Context, rg *ResolvedGateway, m 
 	if st.State == gateway.MandateActive {
 		return true
 	}
-	if err := s.mutateMandate(m.ID, func(mm *models.AutopayMandate, latest *models.AutopayBillingCycle) Effects {
-		return s.engine.OnMandateStatusChanged(mm, latest, st.State)
-	}); err != nil {
+	if err := s.applyMandateState(m.ID, st.State); err != nil {
 		fmt.Printf("[autopay] cannot apply mandate state %s to %s: %v\n", st.State, m.ID, err)
 	}
 	return false
@@ -510,26 +509,26 @@ func (s *Service) SyncFromGateway(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		processInParallel(ms, func(m models.AutopayMandate) error { return s.syncAuthorization(ctx, rg, m) }, name)
+		parallel.ForEach(ms, func(m models.AutopayMandate) error { return s.syncAuthorization(ctx, rg, m) }, name)
 
 		// 2. one-time payments not settled yet
 		ots, err := s.repo.FindOneTimeChargeAttemptsAwaitingPayment(cfgID, now.Add(-7*24*time.Hour), now.Add(-5*time.Minute))
 		if err != nil {
 			return err
 		}
-		processInParallel(ots, func(a models.AutopayChargeAttempt) error { return s.syncOneTime(ctx, rg, a) }, name)
+		parallel.ForEach(ots, func(a models.AutopayChargeAttempt) error { return s.syncOneTime(ctx, rg, a) }, name)
 
 		// 3. notifications never sent: re-send, or fail the attempt when its sends are used up
 		sends, err := s.repo.FindChargeAttemptsAwaitingPreDebitNotificationSend(cfgID, now.Add(-10*time.Minute), maxPreDebitNotificationSendAttempts)
 		if err != nil {
 			return err
 		}
-		processInParallel(sends, func(a models.AutopayChargeAttempt) error { return s.sendNotification(ctx, rg, a.ID) }, name)
+		parallel.ForEach(sends, func(a models.AutopayChargeAttempt) error { return s.sendNotification(ctx, rg, a.ID) }, name)
 		exhausted, err := s.repo.FindChargeAttemptsNotificationSendExhausted(cfgID, now.Add(-10*time.Minute), maxPreDebitNotificationSendAttempts)
 		if err != nil {
 			return err
 		}
-		processInParallel(exhausted, func(a models.AutopayChargeAttempt) error {
+		parallel.ForEach(exhausted, func(a models.AutopayChargeAttempt) error {
 			return s.mutateAttempt(a.ID, func(st State) Effects {
 				return s.engine.OnPreDebitNotificationFailed(st, "notification_send_exhausted", "the pre-debit notification could not be sent")
 			})
@@ -540,14 +539,14 @@ func (s *Service) SyncFromGateway(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		processInParallel(outs, func(a models.AutopayChargeAttempt) error { return s.syncNotificationOutcome(ctx, rg, a) }, name)
+		parallel.ForEach(outs, func(a models.AutopayChargeAttempt) error { return s.syncNotificationOutcome(ctx, rg, a) }, name)
 
 		// 4b. a notification that is still without an outcome after the fetch above and long overdue never will get one
 		overdue, err := s.repo.FindChargeAttemptsAwaitingNotificationOutcome(cfgID, now.Add(-notificationOutcomeTimeout))
 		if err != nil {
 			return err
 		}
-		processInParallel(overdue, func(a models.AutopayChargeAttempt) error {
+		parallel.ForEach(overdue, func(a models.AutopayChargeAttempt) error {
 			return s.mutateAttempt(a.ID, func(st State) Effects {
 				return s.engine.OnPreDebitNotificationFailed(st, "notification_outcome_timeout", "the pre-debit notification was sent but its outcome never arrived")
 			})
@@ -558,7 +557,7 @@ func (s *Service) SyncFromGateway(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		processInParallel(results, func(a models.AutopayChargeAttempt) error { return s.syncDebitResult(ctx, rg, a) }, name)
+		parallel.ForEach(results, func(a models.AutopayChargeAttempt) error { return s.syncDebitResult(ctx, rg, a) }, name)
 
 		// 6. webhook events that were stored but never finished
 		replayErr := s.reprocessWebhookEvents(ctx, rg)
@@ -567,7 +566,7 @@ func (s *Service) SyncFromGateway(ctx context.Context) error {
 		// After the replay (it may flag late authorizations) and whatever its outcome.
 		pending, err := s.repo.FindMandatesPendingGatewayCancel(cfgID)
 		if err == nil {
-			processInParallel(pending, func(m models.AutopayMandate) error { return s.cancelRetiredMandateAtGateway(ctx, rg, m) }, name)
+			parallel.ForEach(pending, func(m models.AutopayMandate) error { return s.cancelRetiredMandateAtGateway(ctx, rg, m) }, name)
 		}
 		return errors.Join(replayErr, err)
 	})
@@ -616,9 +615,7 @@ func (s *Service) syncAuthorization(ctx context.Context, rg *ResolvedGateway, m 
 	}
 	// an authorization nobody completed within a day is closed
 	if fresh, err := s.repo.FindMandateByID(m.ID); err == nil && fresh.Status == models.MandateStatusAwaitingAuthorization && fresh.CreatedAt.Before(s.now().Add(-24*time.Hour)) {
-		return s.mutateMandate(m.ID, func(mm *models.AutopayMandate, latest *models.AutopayBillingCycle) Effects {
-			return s.engine.OnMandateStatusChanged(mm, latest, gateway.MandateExpired)
-		})
+		return s.applyMandateState(m.ID, gateway.MandateExpired)
 	}
 	return nil
 }
@@ -736,7 +733,7 @@ func scheduledDebitAt(c *models.AutopayBillingCycle) time.Time {
 	return c.StartAt
 }
 
-// permanentFailure is a customer/bank-side failure: it counts toward the 9 attempts and drives the amount ladder.
+// permanentFailure is a customer/bank-side failure: it counts toward the cycle's attempt limit and drives the amount ladder.
 func permanentFailure(code, description string) Failure {
 	return Failure{Category: models.FailureCategoryRejectedPermanently, Code: code, Description: description, Counts: true}
 }

@@ -24,3 +24,10 @@ func TestFirstNonEmpty(t *testing.T) {
 		t.Fatal("FirstNonEmpty broke")
 	}
 }
+
+func TestDeref(t *testing.T) {
+	s := "x"
+	if Deref(&s) != "x" || Deref(nil) != "" {
+		t.Fatal("Deref broke")
+	}
+}

@@ -34,6 +34,8 @@ type RecurringPaymentRepository interface {
 	FindBillingCycleByID(id uuid.UUID) (*models.BillingCycle, error)
 	FindBillingCyclesByRecurringPayment(recurringPaymentID uuid.UUID) ([]models.BillingCycle, error)
 	FindLatestBillingCycleByRecurringPayment(recurringPaymentID uuid.UUID) (*models.BillingCycle, error)
+	// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
+	FindLatestPaidBillingCycleByRecurringPayment(recurringPaymentID uuid.UUID) (*models.BillingCycle, error)
 	FindPendingBillingCyclesForRetry(retryDate time.Time) ([]models.BillingCycle, error)
 	UpdateBillingCycle(tx *gorm.DB, bc *models.BillingCycle) error
 
@@ -297,6 +299,19 @@ func (r *recurringPaymentRepository) FindBillingCyclesByRecurringPayment(recurri
 func (r *recurringPaymentRepository) FindLatestBillingCycleByRecurringPayment(recurringPaymentID uuid.UUID) (*models.BillingCycle, error) {
 	var bc models.BillingCycle
 	err := r.db.Where("recurring_payment_id = ?", recurringPaymentID).
+		Order("cycle_number DESC").
+		First(&bc).Error
+	if err != nil {
+		return nil, err
+	}
+	return &bc, nil
+}
+
+// FindLatestPaidBillingCycleByRecurringPayment retrieves the paid billing cycle with the highest cycle number.
+// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
+func (r *recurringPaymentRepository) FindLatestPaidBillingCycleByRecurringPayment(recurringPaymentID uuid.UUID) (*models.BillingCycle, error) {
+	var bc models.BillingCycle
+	err := r.db.Where("recurring_payment_id = ? AND status = ?", recurringPaymentID, models.BillingCycleStatusPaid).
 		Order("cycle_number DESC").
 		First(&bc).Error
 	if err != nil {

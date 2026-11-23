@@ -33,7 +33,7 @@ type CreateRequest struct {
 	MaxDebitAmount      int64 // cap per later debit (minor units)
 	// start of the first billing cycle: required for recurring, ignored for one-time (which always starts now)
 	StartAt          time.Time
-	BillingFrequency string // daily ... yearly; for one-time it is the length of the access window
+	BillingFrequency string // weekly ... yearly (a month is DaysPerMonth = 28 days); for one-time it is the length of the access window
 
 	// one-time
 	Amount      int64
@@ -304,7 +304,7 @@ func (s *Service) syncAuthorizationOrPayment(ctx context.Context, rg *ResolvedGa
 	if m.PaymentType == models.PaymentTypeOneTime {
 		ref := gateway.OneTimePaymentRef{
 			MerchantAutopayID: m.MerchantAutopayID, MerchantPaymentID: attempt.MerchantPaymentID, Kind: oneTimeKind(m),
-			GatewayOrderID: deref(attempt.GatewayOrderID), GatewayPaymentLinkID: deref(attempt.GatewayPaymentLinkID), GatewayPaymentID: deref(attempt.GatewayPaymentID),
+			GatewayOrderID: utils.Deref(attempt.GatewayOrderID), GatewayPaymentLinkID: utils.Deref(attempt.GatewayPaymentLinkID), GatewayPaymentID: utils.Deref(attempt.GatewayPaymentID),
 		}
 		st, err := Call(ctx, s.policyFor(rg, class), func(ctx context.Context) (*gateway.OneTimePaymentStatus, error) {
 			return rg.Gateway.FetchOneTimePaymentStatus(ctx, ref)
@@ -316,7 +316,7 @@ func (s *Service) syncAuthorizationOrPayment(ctx context.Context, rg *ResolvedGa
 	}
 	st, err := Call(ctx, s.policyFor(rg, class), func(ctx context.Context) (*gateway.MandateAuthorizationStatus, error) {
 		ref := mandateRef(m)
-		ref.GatewayOrderID = deref(attempt.GatewayOrderID) // the authorization order (Razorpay finds the token through its payment)
+		ref.GatewayOrderID = utils.Deref(attempt.GatewayOrderID) // the authorization order (Razorpay finds the token through its payment)
 		return rg.Gateway.FetchMandateAuthorizationStatus(ctx, ref)
 	})
 	if err != nil {
@@ -351,8 +351,7 @@ func (s *Service) applyOneTimeStatus(attemptID uuid.UUID, st *gateway.OneTimePay
 			if st.GatewayPaymentID != "" {
 				state.Attempt.GatewayPaymentID = strPtr(st.GatewayPaymentID)
 			}
-			fx := s.engine.OnOneTimePaymentSucceeded(state)
-			return fx
+			return s.engine.OnOneTimePaymentSucceeded(state)
 		})
 	case gateway.PaymentFailed:
 		return s.mutateAttempt(attemptID, func(state State) Effects {
@@ -383,9 +382,7 @@ func (s *Service) Cancel(ctx context.Context, id uuid.UUID) (*MandateView, error
 			return nil, mapGatewayError("cancel mandate", err)
 		}
 	}
-	if err := s.mutateMandate(id, func(mm *models.AutopayMandate, latest *models.AutopayBillingCycle) Effects {
-		return s.engine.OnMandateStatusChanged(mm, latest, gateway.MandateCancelled)
-	}); err != nil {
+	if err := s.applyMandateState(id, gateway.MandateCancelled); err != nil {
 		return nil, err
 	}
 	return s.Get(id)

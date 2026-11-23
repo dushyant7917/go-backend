@@ -137,10 +137,7 @@ func (s *Service) processEvent(rg *ResolvedGateway, ev gateway.Event) error {
 		if err != nil {
 			return err
 		}
-		err = s.mutateMandate(m.ID, func(mm *models.AutopayMandate, latest *models.AutopayBillingCycle) Effects {
-			return s.engine.OnMandateStatusChanged(mm, latest, ev.MandateState)
-		})
-		return err
+		return s.applyMandateState(m.ID, ev.MandateState)
 
 	case gateway.EventMandateAuthorizationSucceeded, gateway.EventMandateAuthorizationFailed:
 		m, err := s.findMandateForEvent(cfgID, ev)
@@ -238,10 +235,7 @@ func (s *Service) refetchAndApply(ctx context.Context, rg *ResolvedGateway, ev g
 		if err != nil {
 			return err
 		}
-		err = s.mutateMandate(m.ID, func(mm *models.AutopayMandate, latest *models.AutopayBillingCycle) Effects {
-			return s.engine.OnMandateStatusChanged(mm, latest, st.State)
-		})
-		return err
+		return s.applyMandateState(m.ID, st.State)
 
 	case gateway.EventMandateAuthorizationSucceeded, gateway.EventMandateAuthorizationFailed,
 		gateway.EventOneTimePaymentSucceeded, gateway.EventOneTimePaymentFailed:

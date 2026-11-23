@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -174,6 +175,8 @@ type harness struct {
 	user   *userModels.User
 	mu     sync.Mutex
 	offset time.Duration // the test clock = real time + offset
+	// frequency is the billing frequency create() uses; empty means monthly
+	frequency string
 }
 
 func newHarness(t *testing.T) *harness {
@@ -230,7 +233,7 @@ func (h *harness) create() *CreateResult {
 	h.t.Helper()
 	res, err := h.svc.Create(context.Background(), CreateRequest{
 		UserID: h.user.ID, AppName: h.cfg.AppName, Gateway: "test", PaymentType: models.PaymentTypeRecurring,
-		AuthorizationAmount: 100, MaxDebitAmount: 29900, StartAt: h.now().Add(72 * time.Hour), BillingFrequency: "monthly",
+		AuthorizationAmount: 100, MaxDebitAmount: 29900, StartAt: h.now().Add(72 * time.Hour), BillingFrequency: cmp.Or(h.frequency, "monthly"),
 	})
 	if err != nil {
 		h.t.Fatalf("create: %v", err)
@@ -370,7 +373,7 @@ func TestRecurringLifecycleEndToEnd(t *testing.T) {
 		t.Fatalf("attempt=%s cycle=%s", got.Status, cycle.Status)
 	}
 	after := h.mandate(id)
-	if want := m.NextChargeDueAt.AddDate(0, 1, 0); !after.NextChargeDueAt.Equal(want) || after.LastSuccessfulChargeAt == nil {
+	if want := m.NextChargeDueAt.AddDate(0, 0, DaysPerMonth); !after.NextChargeDueAt.Equal(want) || after.LastSuccessfulChargeAt == nil {
 		t.Fatalf("next charge %v, want %v", after.NextChargeDueAt, want)
 	}
 
@@ -502,6 +505,57 @@ func TestPermanentRejectionCountsAndSchedulesTheReducedRetry(t *testing.T) {
 	}
 	if retry.PreDebitNotificationSentAt == nil {
 		t.Fatal("the retry attempt must have its own pre-debit notification")
+	}
+}
+
+// A weekly plan (7-day cycle) may retry only up to 3 days before its end, so it gets 2 attempts, not 9: the second
+// rejection ends the cycle, expires the mandate and flags it for cancellation at the gateway.
+func TestWeeklyPlanRunsOutOfAttemptsAfterTwo(t *testing.T) {
+	h := newHarness(t)
+	h.frequency = "weekly"
+	h.gw.submitDebit = func(gateway.DebitRequest) (*gateway.DebitSubmission, error) {
+		return nil, gateway.NewError(gateway.ErrorKindRejectedPermanently, "INSUFFICIENT_FUNDS", "insufficient funds", nil)
+	}
+	id := h.activeMandate()
+	first := h.firstCycleNotified(id)
+	h.readyToDebit(first)
+	h.debitRun()
+	cycle := h.cycleOf(h.latestAttempt(id))
+	if cycle.Status != models.BillingCycleStatusAwaitingPayment || cycle.NextChargeAttemptAt == nil {
+		t.Fatalf("after the first rejection the cycle must still retry: %s next=%v", cycle.Status, cycle.NextChargeAttemptAt)
+	}
+	if want := cycle.StartAt.AddDate(0, 0, 3); !cycle.NextChargeAttemptAt.Equal(want) {
+		t.Fatalf("the one retry is at T+3, got %v want %v", cycle.NextChargeAttemptAt, want)
+	}
+
+	h.advanceTo(*cycle.NextChargeAttemptAt)
+	if err := h.svc.NotifyRetryAttempts(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	retry := h.latestAttempt(id)
+	if retry.AttemptNumber != 2 {
+		t.Fatalf("retry attempt number = %d", retry.AttemptNumber)
+	}
+	h.readyToDebit(retry)
+	h.debitRun()
+
+	m := h.mandate(id)
+	cycle = h.cycleOf(h.latestAttempt(id))
+	if cycle.Status != models.BillingCycleStatusFailedAllAttempts || cycle.NextChargeAttemptAt != nil {
+		t.Fatalf("the second rejection must end the cycle, got %s next=%v", cycle.Status, cycle.NextChargeAttemptAt)
+	}
+	if m.Status != models.MandateStatusExpired || !gatewayCancelPending(m) {
+		t.Fatalf("mandate must expire and be flagged for gateway cancellation, got %s metadata=%v", m.Status, m.Metadata)
+	}
+	// nothing is selected for another retry afterwards
+	before := h.gw.count("submitDebit")
+	h.advanceTo(h.now().Add(3 * 24 * time.Hour))
+	if err := h.svc.NotifyRetryAttempts(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.debitRun()
+	if h.gw.count("submitDebit") != before {
+		t.Fatal("an expired mandate must never be debited again")
 	}
 }
 

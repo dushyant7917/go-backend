@@ -140,7 +140,7 @@ type CreateAuthorizationOrderRequest struct {
 	AuthorizationAmount int64     `json:"authorization_amount" binding:"required,min=1"` // Amount in paise (e.g., 100 for ₹1)
 	MaxAmount           int64     `json:"max_amount" binding:"required,min=1"`           // Max per debit in paise
 	StartAt             time.Time `json:"start_at" binding:"required"`                   // First billing cycle start date
-	Frequency           string    `json:"frequency" binding:"required,oneof=daily weekly fortnightly bimonthly monthly quarterly half_yearly yearly as_presented"`
+	Frequency           string    `json:"frequency" binding:"required,oneof=weekly fortnightly monthly quarterly half_yearly yearly as_presented"`
 }
 
 // VerifyAuthorizationPaymentRequest represents the request for verifying authorization payment
@@ -171,7 +171,7 @@ type CreateRegistrationLinkRequest struct {
 	AuthorizationAmount int64     `json:"authorization_amount" binding:"required,min=1"` // Amount in paise
 	MaxAmount           int64     `json:"max_amount" binding:"required,min=1"`           // Max per debit in paise
 	StartAt             time.Time `json:"start_at" binding:"required"`                   // First billing cycle start date
-	Frequency           string    `json:"frequency" binding:"required,oneof=daily weekly fortnightly bimonthly monthly quarterly half_yearly yearly as_presented"`
+	Frequency           string    `json:"frequency" binding:"required,oneof=weekly fortnightly monthly quarterly half_yearly yearly as_presented"`
 }
 
 // RegistrationLinkResponse represents the response for registration link creation
@@ -231,7 +231,7 @@ type CreateOneTimePaymentOrderRequest struct {
 	AppName   string    `json:"app_name" binding:"required,min=1,max=100"`
 	Amount    int64     `json:"amount" binding:"required,min=1"` // Amount in paise
 	StartAt   time.Time `json:"start_at" binding:"required"`     // Used for end_at calculation and record-keeping
-	Frequency string    `json:"frequency" binding:"required,oneof=daily weekly fortnightly bimonthly monthly quarterly half_yearly yearly as_presented"`
+	Frequency string    `json:"frequency" binding:"required,oneof=weekly fortnightly monthly quarterly half_yearly yearly as_presented"`
 }
 
 // CreateOneTimePaymentLinkRequest represents the request for creating a hosted one-time payment link
@@ -240,7 +240,7 @@ type CreateOneTimePaymentLinkRequest struct {
 	AppName   string    `json:"app_name" binding:"required,min=1,max=100"`
 	Amount    int64     `json:"amount" binding:"required,min=1"` // Amount in paise
 	StartAt   time.Time `json:"start_at" binding:"required"`
-	Frequency string    `json:"frequency" binding:"required,oneof=daily weekly fortnightly bimonthly monthly quarterly half_yearly yearly as_presented"`
+	Frequency string    `json:"frequency" binding:"required,oneof=weekly fortnightly monthly quarterly half_yearly yearly as_presented"`
 }
 
 // VerifyOneTimePaymentRequest represents the request for verifying a one-time payment

@@ -1,84 +1,17 @@
 package main
 
 import (
-	"log"
-	"time"
-
-	metaEventRepo "go-backend/internal/apps/meta_event/repository"
-	metaEventSvc "go-backend/internal/apps/meta_event/service"
-	metaDatasetRepo "go-backend/internal/apps/metadataset/config/repository"
-	posthogConfigRepository "go-backend/internal/apps/posthog/config/repository"
-	configRepo "go-backend/internal/apps/razorpay/config/repository"
-	recurringPaymentRepo "go-backend/internal/apps/razorpay/recurring_payment/repository"
 	"go-backend/internal/apps/razorpay/recurring_payment/service"
-	userRepo "go-backend/internal/apps/user/repository"
-	"go-backend/internal/common/database"
-	"go-backend/pkg/utils"
+	"go-backend/internal/common/cronrun"
 
-	"github.com/getsentry/sentry-go"
-	"github.com/joho/godotenv"
+	"gorm.io/gorm"
 )
 
 func main() {
-	// Load environment variables from appropriate file
-	env := utils.GetEnv("GO_ENV", "local")
-	envFile := ".env." + env
-	if err := godotenv.Load(envFile); err != nil {
-		// Fallback to .env if environment-specific file not found
-		if err := godotenv.Load(); err != nil {
-			log.Printf("No %s or .env file found, using environment variables", envFile)
-		}
-	}
-
-	timestamp := time.Now().Format("2006-01-02 15:04:05")
-	log.Printf("[%s] Starting charge pending payments job (Cron C)\n", timestamp)
-
-	// Initialize Sentry
-	sentryDsn := utils.GetEnv("SENTRY_DSN", "")
-	if sentryDsn != "" {
-		if err := sentry.Init(sentry.ClientOptions{
-			Dsn:         sentryDsn,
-			Environment: env,
-		}); err != nil {
-			log.Printf("[%s] Sentry initialization failed: %v\n", timestamp, err)
-		} else {
-			log.Printf("[%s] ✓ Sentry initialized\n", timestamp)
-		}
-		defer sentry.Flush(2 * time.Second)
-	}
-
-	// Connect to database
-	dbConfig := database.Config{
-		Host:     utils.GetEnv("DB_HOST", "localhost"),
-		Port:     utils.GetEnv("DB_PORT", "5432"),
-		User:     utils.GetEnv("DB_USER", "postgres"),
-		Password: utils.GetEnv("DB_PASSWORD", ""),
-		DBName:   utils.GetEnv("DB_NAME", "gobackend"),
-		SSLMode:  utils.GetEnv("DB_SSL_MODE", "disable"),
-	}
-
-	db, err := database.NewCronConnection(dbConfig)
-	if err != nil {
-		log.Fatalf("[%s] ✗ Failed to connect to database: %v\n", timestamp, err)
-	}
-
-	log.Printf("[%s] ✓ Database connected successfully\n", timestamp)
-
-	// Initialize repositories and service
-	razorpayConfigRepo := configRepo.NewRazorpayConfigRepository(db)
-	recurringPaymentRepository := recurringPaymentRepo.NewRecurringPaymentRepository(db)
-	userRepository := userRepo.NewUserRepository(db)
-	metaDatasetConfigRepo := metaDatasetRepo.NewMetaDatasetConfigRepository(db)
-	posthogConfigRepo := posthogConfigRepository.NewPostHogConfigRepository(db)
-	metaEventRepository := metaEventRepo.NewMetaEventRepository(db)
-	metaEventService := metaEventSvc.NewMetaEventService(metaEventRepository)
-	recurringPaymentService := service.NewRecurringPaymentService(recurringPaymentRepository, razorpayConfigRepo, userRepository, metaDatasetConfigRepo, posthogConfigRepo, metaEventService)
-
-	// Cron C: Charge pending payments - create recurring payment via Razorpay SDK
-	// Finds payment attempts in created/pending state created 25+ hours ago and charges them
-	if err := recurringPaymentService.ChargePendingPayments(); err != nil {
-		log.Printf("[%s] ✗ Charge pending payments job failed: %v\n", timestamp, err)
-	} else {
-		log.Printf("[%s] ✓ Charge pending payments job completed successfully\n", timestamp)
-	}
+	cronrun.Run("Charge pending payments job", func(db *gorm.DB, _ string) error {
+		svc := service.NewRecurringPaymentServiceFromDB(db)
+		err := svc.ChargePendingPayments()
+		svc.WaitForEvents() // flush Meta/PostHog events before the process exits
+		return err
+	})
 }

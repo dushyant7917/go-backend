@@ -75,6 +75,8 @@ type Repository interface {
 	// Row locking (call inside a transaction): serializes a webhook racing a cron on the same rows.
 	LockChargeAttemptState(tx *gorm.DB, attemptID uuid.UUID) (*models.AutopayChargeAttempt, *models.AutopayBillingCycle, *models.AutopayMandate, error)
 	LockMandate(tx *gorm.DB, mandateID uuid.UUID) (*models.AutopayMandate, *models.AutopayBillingCycle, error)
+	// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
+	LockLatestPaidBillingCycle(tx *gorm.DB, mandateID uuid.UUID) (*models.AutopayBillingCycle, error)
 	CountNonCountedChargeAttempts(billingCycleID uuid.UUID, attemptNumber int) (int, error)
 
 	// Claims: each returns true only for the single caller that won the race.
@@ -580,6 +582,23 @@ func (r *repository) LockMandate(tx *gorm.DB, mandateID uuid.UUID) (*models.Auto
 		return nil, nil, err
 	}
 	return &m, &c, nil
+}
+
+// LockLatestPaidBillingCycle loads the paid cycle with the highest cycle number (nil when there is none) with
+// SELECT ... FOR UPDATE. Call it inside a transaction.
+// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
+func (r *repository) LockLatestPaidBillingCycle(tx *gorm.DB, mandateID uuid.UUID) (*models.AutopayBillingCycle, error) {
+	var c models.AutopayBillingCycle
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("autopay_mandate_id = ? AND status = ?", mandateID, models.BillingCycleStatusPaid).
+		Order("cycle_number DESC").First(&c).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 // CountNonCountedChargeAttempts counts the gateway_unavailable attempts of a cycle that have the given number, so a

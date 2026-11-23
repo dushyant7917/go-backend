@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"go-backend/internal/apps/autopay/gateway"
@@ -12,6 +11,7 @@ import (
 	"go-backend/internal/apps/autopay/ratelimit"
 	"go-backend/internal/apps/autopay/repository"
 	userModels "go-backend/internal/apps/user/models"
+	"go-backend/pkg/utils"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/google/uuid"
@@ -120,6 +120,10 @@ func (s *Service) mutateAttempt(attemptID uuid.UUID, fn func(State) Effects) err
 		if !fx.Changed {
 			return nil
 		}
+		// EXPERIMENT:cancel-extend-6months (see extendPaidCycleOnCancel)
+		if err := s.extendPaidCycleOnCancel(tx, fx, m, c); err != nil {
+			return err
+		}
 		return s.saveState(tx, st)
 	})
 	if err != nil {
@@ -143,6 +147,10 @@ func (s *Service) mutateMandate(mandateID uuid.UUID, fn func(m *models.AutopayMa
 		if !fx.Changed {
 			return nil
 		}
+		// EXPERIMENT:cancel-extend-6months (see extendPaidCycleOnCancel)
+		if err := s.extendPaidCycleOnCancel(tx, fx, m, latest); err != nil {
+			return err
+		}
 		if latest != nil {
 			if err := s.repo.UpdateBillingCycle(tx, latest); err != nil {
 				return err
@@ -155,6 +163,14 @@ func (s *Service) mutateMandate(mandateID uuid.UUID, fn func(m *models.AutopayMa
 	}
 	s.publish(fx, st)
 	return nil
+}
+
+// applyMandateState applies a mandate state (reported by the gateway, fetched from it, or decided by the core) to the
+// mandate under its row lock.
+func (s *Service) applyMandateState(mandateID uuid.UUID, state gateway.MandateState) error {
+	return s.mutateMandate(mandateID, func(m *models.AutopayMandate, latest *models.AutopayBillingCycle) Effects {
+		return s.engine.OnMandateStatusChanged(m, latest, state)
+	})
 }
 
 // saveState persists the attempt, cycle and mandate of a State inside tx.
@@ -226,13 +242,6 @@ func (s *Service) loadCycleAndMandate(billingCycleID uuid.UUID) (*models.Autopay
 	return cycle, m, nil
 }
 
-func deref(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
-}
-
 func strPtr(s string) *string {
 	if s == "" {
 		return nil
@@ -243,8 +252,8 @@ func strPtr(s string) *string {
 func mandateRef(m *models.AutopayMandate) gateway.MandateRef {
 	return gateway.MandateRef{
 		MerchantAutopayID:              m.MerchantAutopayID,
-		GatewayMandateID:               deref(m.GatewayMandateID),
-		GatewayCustomerID:              deref(m.GatewayCustomerID),
+		GatewayMandateID:               utils.Deref(m.GatewayMandateID),
+		GatewayCustomerID:              utils.Deref(m.GatewayCustomerID),
 		AuthorizationMerchantPaymentID: AuthorizationMerchantPaymentID(m.ID),
 	}
 }
@@ -253,42 +262,16 @@ func attemptRef(m *models.AutopayMandate, a *models.AutopayChargeAttempt) gatewa
 	return gateway.ChargeAttemptRef{
 		Mandate:                mandateRef(m),
 		MerchantPaymentID:      a.MerchantPaymentID,
-		GatewayOrderID:         deref(a.GatewayOrderID),
-		GatewayPaymentID:       deref(a.GatewayPaymentID),
-		PreDebitNotificationID: deref(a.PreDebitNotificationID),
-		DebitExecutionID:       deref(a.DebitExecutionID),
+		GatewayOrderID:         utils.Deref(a.GatewayOrderID),
+		GatewayPaymentID:       utils.Deref(a.GatewayPaymentID),
+		PreDebitNotificationID: utils.Deref(a.PreDebitNotificationID),
+		DebitExecutionID:       utils.Deref(a.DebitExecutionID),
 	}
 }
 
 func userInfo(u *userModels.User) gateway.UserInfo {
-	info := gateway.UserInfo{UserID: u.ID.String(), Name: deref(u.Name), Email: deref(u.Email), Phone: deref(u.Phone), CountryCode: deref(u.CountryCode)}
+	info := gateway.UserInfo{UserID: u.ID.String(), Name: utils.Deref(u.Name), Email: utils.Deref(u.Email), Phone: utils.Deref(u.Phone), CountryCode: utils.Deref(u.CountryCode)}
 	return info
-}
-
-// processInParallel runs processor over items with bounded concurrency, recovering from panics so one bad row does
-// not stop the run.
-func processInParallel[T any](items []T, processor func(T) error, logPrefix string) {
-	const maxConcurrency = 5
-	sem := make(chan struct{}, maxConcurrency)
-	var wg sync.WaitGroup
-	for _, item := range items {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(item T) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			defer func() {
-				if r := recover(); r != nil {
-					fmt.Printf("[%s] PANIC: %v\n", logPrefix, r)
-					sentry.CaptureException(fmt.Errorf("[%s] panic: %v", logPrefix, r))
-				}
-			}()
-			if err := processor(item); err != nil {
-				fmt.Printf("[%s] ERROR: %v\n", logPrefix, err)
-			}
-		}(item)
-	}
-	wg.Wait()
 }
 
 // forEachConfig runs fn for every active config (merchant account), isolating failures per config.

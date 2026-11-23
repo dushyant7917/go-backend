@@ -217,7 +217,7 @@ func buildCancelledEmail(rows []cancelledRow, loc *time.Location) string {
 
 		cells = append(cells, []cell{
 			textCell(r.Gateway),
-			phoneCell(deref(r.CountryCode), deref(r.Phone)),
+			phoneCell(utils.Deref(r.CountryCode), utils.Deref(r.Phone)),
 			textCell(paid),
 			textCell(r.CreatedAt.In(loc).Format("2006-01-02 15:04")),
 			textCell(r.UpdatedAt.In(loc).Format("2006-01-02 15:04")),
@@ -341,13 +341,6 @@ func htmlDocument(heading string, summary []string, headers []string, rows [][]c
 // plainEmail renders a simple message body (no table) for empty result sets.
 func plainEmail(heading, message string) string {
 	return htmlPage(heading, `<p style="margin:0;color:#555;">`+html.EscapeString(message)+`</p>`)
-}
-
-func deref(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
 }
 
 // ==================== Email sending (Gmail SMTP) ====================

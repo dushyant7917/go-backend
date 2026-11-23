@@ -23,3 +23,11 @@ func Truncate(s string, n int) string {
 	}
 	return s[:n]
 }
+
+// Deref returns *p, or "" when p is nil.
+func Deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
