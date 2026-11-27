@@ -302,14 +302,19 @@ func TestBillingWindowQueries(t *testing.T) {
 		t.Fatal("the retry queue is scoped to the config")
 	}
 
-	// new-cycle queue needs the LATEST cycle to be paid
+	// new-cycle queue needs the LATEST cycle to be closed: never while a round is still open (awaiting payment) ...
 	if got, _ = f.repo.FindRecurringMandatesForNewBillingCycle(f.cfg.ID, start, end); len(got) != 0 {
-		t.Fatal("a mandate whose latest cycle is unpaid must not get a new cycle")
+		t.Fatal("a mandate whose latest cycle is still open must not get a new cycle")
+	}
+	// ... but any closed cycle starts the next round: paid, or failed/skipped/cancelled on a mandate that is still active
+	// (the sweeper's H3 puts such a mandate back on schedule)
+	for _, closed := range []models.BillingCycleStatus{models.BillingCycleStatusPaid, models.BillingCycleStatusFailedAllAttempts, models.BillingCycleStatusSkipped, models.BillingCycleStatusCancelled} {
+		must(t, f.db.Model(&models.AutopayBillingCycle{}).Where("id = ?", f.cycle.ID).Update("status", closed).Error)
+		if got, _ = f.repo.FindRecurringMandatesForNewBillingCycle(f.cfg.ID, start, end); len(got) != 1 {
+			t.Fatalf("a mandate with a %s latest cycle and a due charge must be queued, got %d", closed, len(got))
+		}
 	}
 	must(t, f.db.Model(&models.AutopayBillingCycle{}).Where("id = ?", f.cycle.ID).Update("status", models.BillingCycleStatusPaid).Error)
-	if got, _ = f.repo.FindRecurringMandatesForNewBillingCycle(f.cfg.ID, start, end); len(got) != 1 {
-		t.Fatalf("a mandate with a paid latest cycle and a due charge must be queued, got %d", len(got))
-	}
 	// ...but not when the mandate ends inside the window
 	soon := f.now.Add(2 * time.Hour)
 	must(t, f.db.Model(&models.AutopayMandate{}).Where("id = ?", f.mandate.ID).Update("end_at", soon).Error)
@@ -329,10 +334,15 @@ func TestIsSubscriptionActiveAndTrialUsed(t *testing.T) {
 		t.Fatal("no paid cycle 0 yet: the trial is not used")
 	}
 
-	auth := f.newCycle(t, 0, models.BillingCycleStatusPaid, nil)
-	_ = auth
+	// access comes from access_valid_until on the mandate, not from the cycles: a paid cycle 0 alone grants nothing
+	f.newCycle(t, 0, models.BillingCycleStatusPaid, nil)
+	if active, _ := f.repo.IsSubscriptionActive(uid, app, f.now.Add(time.Hour)); active {
+		t.Fatal("a paid cycle without access_valid_until must not be active")
+	}
+	accessEnd := f.now.Add(30 * 24 * time.Hour)
+	must(t, f.db.Model(&models.AutopayMandate{}).Where("id = ?", f.mandate.ID).Update("access_valid_until", accessEnd).Error)
 	if active, _ := f.repo.IsSubscriptionActive(uid, app, f.now.Add(time.Hour)); !active {
-		t.Fatal("a paid cycle 0 covering now must be active")
+		t.Fatal("access_valid_until in the future must be active")
 	}
 	if used, _ := f.repo.HasCompletedAuthorizationPayment(uid, app); !used {
 		t.Fatal("a paid cycle 0 means the trial is used")
@@ -416,15 +426,16 @@ func TestLookupsAreScopedByConfig(t *testing.T) {
 	}
 }
 
-// Cycles are half-open [start_at, end_at): recurring mandates get models.RecurringCycleGrace past end_at, one-time
-// payments end exactly at end_at.
+// Access ends at access_valid_until: recurring mandates get models.RecurringCycleGrace past it, one-time payments end
+// exactly at it.
 func TestIsSubscriptionActiveCycleBoundaryAndRecurringOnlyGrace(t *testing.T) {
 	f := newFixture(t)
 	app := f.cfg.AppName
 	end := f.now.Add(30 * 24 * time.Hour) // newCycle's end_at
 
-	// recurring: paid cycle 0 ending at `end`
+	// recurring: access valid until `end`
 	f.newCycle(t, 0, models.BillingCycleStatusPaid, nil)
+	must(t, f.db.Model(&models.AutopayMandate{}).Where("id = ?", f.mandate.ID).Update("access_valid_until", end).Error)
 	recurring := f.mandate.UserID
 	for _, c := range []struct {
 		at   time.Time
@@ -443,7 +454,7 @@ func TestIsSubscriptionActiveCycleBoundaryAndRecurringOnlyGrace(t *testing.T) {
 	oneTime := models.AutopayMandate{
 		UserID: newUser(t, f.db), AppName: app, GatewayConfigID: f.cfg.ID, PaymentType: models.PaymentTypeOneTime,
 		MerchantAutopayID: "m-" + uuid.NewString(), Status: models.MandateStatusActive, MaxDebitAmount: 9900,
-		BillingFrequency: "monthly", StartAt: &f.now, EndAt: &end,
+		BillingFrequency: "monthly", StartAt: &f.now, EndAt: &end, AccessValidUntil: &end,
 	}
 	must(t, f.repo.CreateMandate(nil, &oneTime))
 	must(t, f.repo.CreateBillingCycle(nil, &models.AutopayBillingCycle{

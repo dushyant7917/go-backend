@@ -59,10 +59,14 @@ type RecurringPayment struct {
 	EndAt              *time.Time             `json:"end_at"`
 	LastChargedAt      *time.Time             `json:"last_charged_at"`
 	NextChargeAt       *time.Time             `json:"next_charge_at"`
-	Metadata           utils.Metadata         `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
-	CreatedAt          time.Time              `json:"created_at"`
-	UpdatedAt          time.Time              `json:"updated_at"`
-	DeletedAt          gorm.DeletedAt         `gorm:"index" json:"deleted_at,omitempty"`
+	// AccessValidUntil is how long the user can use the app because of this row (the single input of IsSubscriptionActive, for
+	// recurring mandates and one-time payments alike): set when the authorization / one-time payment succeeds and extended by
+	// every successful charge (see rollingbilling.ExtendAccess). NULL = no access.
+	AccessValidUntil *time.Time     `json:"access_valid_until"`
+	Metadata         utils.Metadata `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
+	DeletedAt        gorm.DeletedAt `gorm:"index" json:"deleted_at,omitempty"`
 }
 
 // BeforeCreate hook to generate UUID before creating record
@@ -78,19 +82,21 @@ func (r *RecurringPayment) BeforeCreate(tx *gorm.DB) error {
 
 // BillingCycle represents a single billing period
 type BillingCycle struct {
-	ID                 uuid.UUID          `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"`
-	RecurringPaymentID uuid.UUID          `gorm:"type:uuid;not null;index" json:"recurring_payment_id"`
-	CycleNumber        int                `gorm:"not null" json:"cycle_number"` // 0 for authorization, 1+ for billing
-	StartAt            time.Time          `gorm:"not null" json:"start_at"`
-	EndAt              *time.Time         `json:"end_at"`
-	Amount             int64              `gorm:"not null" json:"amount"` // Amount in paise
-	LastAttemptAt      *time.Time         `json:"last_attempt_at"`
-	NextAttemptAt      *time.Time         `json:"next_attempt_at"`
-	ChargeAttempts     int                `gorm:"default:0" json:"charge_attempts"`
-	Status             BillingCycleStatus `gorm:"type:varchar(50);not null;default:'pending';index" json:"status"`
-	Metadata           utils.Metadata     `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
-	CreatedAt          time.Time          `json:"created_at"`
-	UpdatedAt          time.Time          `json:"updated_at"`
+	ID                 uuid.UUID  `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"`
+	RecurringPaymentID uuid.UUID  `gorm:"type:uuid;not null;index" json:"recurring_payment_id"`
+	CycleNumber        int        `gorm:"not null" json:"cycle_number"` // 0 for authorization, 1+ for billing
+	StartAt            time.Time  `gorm:"not null" json:"start_at"`
+	EndAt              *time.Time `json:"end_at"`
+	Amount             int64      `gorm:"not null" json:"amount"` // Amount in paise
+	LastAttemptAt      *time.Time `json:"last_attempt_at"`
+	NextAttemptAt      *time.Time `json:"next_attempt_at"`
+	ChargeAttempts     int        `gorm:"default:0" json:"charge_attempts"`
+	// AccessDays is how many days of access the successful charge of this cycle granted (audit; 0 until it is paid).
+	AccessDays int                `gorm:"not null;default:0" json:"access_days"`
+	Status     BillingCycleStatus `gorm:"type:varchar(50);not null;default:'pending';index" json:"status"`
+	Metadata   utils.Metadata     `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	CreatedAt  time.Time          `json:"created_at"`
+	UpdatedAt  time.Time          `json:"updated_at"`
 }
 
 // BeforeCreate hook to generate UUID before creating record

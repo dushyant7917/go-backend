@@ -3,6 +3,8 @@ package repository
 import (
 	"time"
 
+	"go-backend/internal/common/rollingbilling"
+
 	"go-backend/internal/apps/razorpay/recurring_payment/models"
 
 	"github.com/google/uuid"
@@ -29,13 +31,21 @@ type RecurringPaymentRepository interface {
 	IsSubscriptionActive(userID uuid.UUID, appName string, now time.Time) (bool, error)
 	UpdateRecurringPayment(tx *gorm.DB, rp *models.RecurringPayment) error
 
+	// Stale-schedule sweeper and token cancellation (see the service's sweeper.go)
+	FindStaleRecurringPayments(windowStart, settledBefore, now time.Time, limit int) ([]models.RecurringPayment, error)
+	FindActiveRecurringPaymentsPastEnd(now time.Time, limit int) ([]models.RecurringPayment, error)
+	SetNextChargeAtIfStale(id uuid.UUID, next, windowStart time.Time) (bool, error)
+	SetCycleNextAttemptAtIfStale(cycleID uuid.UUID, next, windowStart time.Time) (bool, error)
+	EndRecurringPaymentIfLive(tx *gorm.DB, id uuid.UUID, status models.RecurringPaymentStatus) (bool, error)
+	CloseBillingCycleIfPending(tx *gorm.DB, cycleID uuid.UUID, status models.BillingCycleStatus) (bool, error)
+	FindRecurringPaymentsPendingTokenCancel(limit int) ([]models.RecurringPayment, error)
+	ClearGatewayCancelPending(id uuid.UUID) error
+
 	// BillingCycle operations
 	CreateBillingCycle(tx *gorm.DB, bc *models.BillingCycle) error
 	FindBillingCycleByID(id uuid.UUID) (*models.BillingCycle, error)
 	FindBillingCyclesByRecurringPayment(recurringPaymentID uuid.UUID) ([]models.BillingCycle, error)
 	FindLatestBillingCycleByRecurringPayment(recurringPaymentID uuid.UUID) (*models.BillingCycle, error)
-	// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
-	FindLatestPaidBillingCycleByRecurringPayment(recurringPaymentID uuid.UUID) (*models.BillingCycle, error)
 	FindPendingBillingCyclesForRetry(retryDate time.Time) ([]models.BillingCycle, error)
 	UpdateBillingCycle(tx *gorm.DB, bc *models.BillingCycle) error
 
@@ -118,12 +128,13 @@ func (r *recurringPaymentRepository) FindRecurringPaymentsForNotification(window
 }
 
 // FindRecurringPaymentsForNewBillingCycle finds recurring payments ready for a new billing cycle
-// Only returns payments where the latest billing cycle is paid (cycle 0 authorization is always paid)
+// Only returns payments whose latest billing cycle is closed: paid (cycle 0 authorization is always paid), or
+// failed/skipped/cancelled on a payment that is still active (the next round starts either way)
 func (r *recurringPaymentRepository) FindRecurringPaymentsForNewBillingCycle(windowStart, windowEnd time.Time) ([]models.RecurringPayment, error) {
 	var rps []models.RecurringPayment
 	// Find active recurring payments where:
 	// 1. next_charge_at is in the notification window (billingwindow.Bounds)
-	// 2. Latest billing cycle is paid (cycle 0 authorization is always paid, so first billing cycle qualifies)
+	// 2. Latest billing cycle is closed, i.e. not pending (cycle 0 authorization is always paid, so first billing cycle qualifies)
 	// 3. Mandate hasn't expired (end_at is null OR end_at > window_end)
 	err := r.db.Raw(`
 		SELECT rp.*
@@ -139,8 +150,8 @@ func (r *recurringPaymentRepository) FindRecurringPaymentsForNewBillingCycle(win
 			WHERE bc.recurring_payment_id = rp.id
 			ORDER BY bc.cycle_number DESC
 			LIMIT 1
-		) = ?
-	`, models.RecurringPaymentStatusActive, windowStart, windowEnd, windowEnd, models.BillingCycleStatusPaid).
+		) <> ?
+	`, models.RecurringPaymentStatusActive, windowStart, windowEnd, windowEnd, models.BillingCycleStatusPending).
 		Scan(&rps).Error
 	if err != nil {
 		return nil, err
@@ -234,32 +245,22 @@ func (r *recurringPaymentRepository) HasCompletedAuthorizationPayment(userID uui
 	return count > 0, nil
 }
 
-// IsSubscriptionActive returns true if the user has a billing cycle covering now with an appropriate status.
-// Cycle 0 (authorization/trial) requires paid; cycle >= 1 requires paid or pending.
-// A 24h grace window is applied to end_at to cover the intentional gap between cycle 0 and cycle 1,
-// and to handle cases where the next cycle hasn't been created yet.
-// Checks across all recurring payments for the user to handle the double-authorization edge case.
+// IsSubscriptionActive returns true if the user has access to the app: one query on the recurring payments, for
+// recurring mandates and one-time payments alike. access_valid_until is set when the authorization / one-time payment
+// succeeds and extended by every successful charge (see handlePaymentCaptured); NULL means no access. A 24h grace is
+// applied past it, to cover the gap between rounds and a next round that has not been created yet. Checks across all
+// recurring payments for the user to handle the double-authorization edge case.
 func (r *recurringPaymentRepository) IsSubscriptionActive(userID uuid.UUID, appName string, now time.Time) (bool, error) {
 	var count int64
-	endAtThreshold := now.Add(-24 * time.Hour)
 	err := r.db.Raw(`
 		SELECT COUNT(*)
-		FROM billing_cycles bc
-		JOIN recurring_payments rp ON rp.id = bc.recurring_payment_id
+		FROM recurring_payments rp
 		WHERE rp.user_id = ?
 		  AND rp.app_name = ?
 		  AND rp.deleted_at IS NULL
-		  AND bc.start_at <= ?
-		  AND bc.end_at >= ?
-		  AND (
-		    (bc.cycle_number = 0 AND bc.status = ?)
-		    OR
-		    (bc.cycle_number >= 1 AND bc.status IN ?)
-		  )
-	`, userID, appName, now, endAtThreshold,
-		models.BillingCycleStatusPaid,
-		[]models.BillingCycleStatus{models.BillingCycleStatusPaid, models.BillingCycleStatusPending},
-	).Scan(&count).Error
+		  AND rp.access_valid_until IS NOT NULL
+		  AND rp.access_valid_until > ?
+	`, userID, appName, now.Add(-24*time.Hour)).Scan(&count).Error
 	if err != nil {
 		return false, err
 	}
@@ -307,17 +308,106 @@ func (r *recurringPaymentRepository) FindLatestBillingCycleByRecurringPayment(re
 	return &bc, nil
 }
 
-// FindLatestPaidBillingCycleByRecurringPayment retrieves the paid billing cycle with the highest cycle number.
-// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
-func (r *recurringPaymentRepository) FindLatestPaidBillingCycleByRecurringPayment(recurringPaymentID uuid.UUID) (*models.BillingCycle, error) {
-	var bc models.BillingCycle
-	err := r.db.Where("recurring_payment_id = ? AND status = ?", recurringPaymentID, models.BillingCycleStatusPaid).
-		Order("cycle_number DESC").
-		First(&bc).Error
-	if err != nil {
-		return nil, err
-	}
-	return &bc, nil
+// FindStaleRecurringPayments returns, oldest first, the active recurring payments (with a token) that the notice crons
+// would never select again (their finders only look back to windowStart), so they would silently stop billing:
+//   - the latest cycle is closed (paid, or failed/skipped/cancelled on a payment that is still active), was closed before
+//     settledBefore (not a transition in progress) and next_charge_at is NULL or older than windowStart;
+//   - or the latest cycle (>= 1) is still pending with NO live attempt (created/pending) and its next_attempt_at is NULL
+//     or older than windowStart.
+//
+// Payments flagged for token cancellation, past their own end_at, or without a token (one-time payments) are excluded.
+func (r *recurringPaymentRepository) FindStaleRecurringPayments(windowStart, settledBefore, now time.Time, limit int) ([]models.RecurringPayment, error) {
+	var rps []models.RecurringPayment
+	err := r.db.Raw(`
+		SELECT rp.*
+		  FROM recurring_payments rp
+		  JOIN LATERAL (SELECT bc.* FROM billing_cycles bc WHERE bc.recurring_payment_id = rp.id ORDER BY bc.cycle_number DESC LIMIT 1) lc ON true
+		 WHERE rp.deleted_at IS NULL
+		   AND rp.status = ?
+		   AND rp.token_id IS NOT NULL
+		   AND rp.razorpay_customer_id IS NOT NULL
+		   AND (rp.end_at IS NULL OR rp.end_at > ?)
+		   AND COALESCE(rp.metadata ->> '`+rollingbilling.GatewayCancelPendingKey+`', '') <> 'true'
+		   AND (
+		        (lc.status <> ? AND lc.updated_at <= ? AND (rp.next_charge_at IS NULL OR rp.next_charge_at < ?))
+		     OR (lc.status = ? AND lc.cycle_number >= 1 AND (lc.next_attempt_at IS NULL OR lc.next_attempt_at < ?)
+		         AND NOT EXISTS (SELECT 1 FROM payment_attempts pa
+		                          WHERE pa.billing_cycle_id = lc.id AND pa.status IN (?, ?)))
+		   )
+		 ORDER BY CASE WHEN lc.status = ? THEN lc.next_attempt_at ELSE rp.next_charge_at END ASC NULLS FIRST
+		 LIMIT ?`,
+		models.RecurringPaymentStatusActive, now,
+		models.BillingCycleStatusPending, settledBefore, windowStart,
+		models.BillingCycleStatusPending, windowStart,
+		models.PaymentAttemptStatusCreated, models.PaymentAttemptStatusPending,
+		models.BillingCycleStatusPending, limit,
+	).Scan(&rps).Error
+	return rps, err
+}
+
+// FindActiveRecurringPaymentsPastEnd returns active recurring payments (with a token) whose own end_at has passed: the
+// token has expired at Razorpay, so they are expired here instead of being rescheduled.
+func (r *recurringPaymentRepository) FindActiveRecurringPaymentsPastEnd(now time.Time, limit int) ([]models.RecurringPayment, error) {
+	var rps []models.RecurringPayment
+	err := r.db.Where("status = ? AND token_id IS NOT NULL AND end_at IS NOT NULL AND end_at <= ?", models.RecurringPaymentStatusActive, now).
+		Order("end_at ASC").Limit(limit).Find(&rps).Error
+	return rps, err
+}
+
+// SetNextChargeAtIfStale moves the payment's next_charge_at to next only while it is still active and the date is still
+// NULL or older than windowStart (atomic: a webhook or cron that moved it in the meantime wins). Reports whether it moved.
+func (r *recurringPaymentRepository) SetNextChargeAtIfStale(id uuid.UUID, next, windowStart time.Time) (bool, error) {
+	res := r.db.Model(&models.RecurringPayment{}).
+		Where("id = ? AND status = ? AND (next_charge_at IS NULL OR next_charge_at < ?)", id, models.RecurringPaymentStatusActive, windowStart).
+		Update("next_charge_at", next)
+	return res.RowsAffected > 0, res.Error
+}
+
+// SetCycleNextAttemptAtIfStale is SetNextChargeAtIfStale for a pending cycle's next_attempt_at. It also re-checks that the
+// cycle still has NO live attempt (created / pending): the sweeper's Razorpay calls can take minutes, and an attempt created
+// in the meantime must not be given a second order.
+func (r *recurringPaymentRepository) SetCycleNextAttemptAtIfStale(cycleID uuid.UUID, next, windowStart time.Time) (bool, error) {
+	res := r.db.Model(&models.BillingCycle{}).
+		Where(`id = ? AND status = ? AND (next_attempt_at IS NULL OR next_attempt_at < ?)
+		       AND NOT EXISTS (SELECT 1 FROM payment_attempts pa WHERE pa.billing_cycle_id = billing_cycles.id AND pa.status IN (?, ?))`,
+			cycleID, models.BillingCycleStatusPending, windowStart, models.PaymentAttemptStatusCreated, models.PaymentAttemptStatusPending).
+		Update("next_attempt_at", next)
+	return res.RowsAffected > 0, res.Error
+}
+
+// EndRecurringPaymentIfLive ends a payment whose Razorpay token is gone (status cancelled / expired) and stops its scheduling:
+// ONLY the columns it changes, and only while the payment is still active / paused / created, so a webhook that updated the row meanwhile (a payment that extended access, say) is not
+// overwritten by a stale copy the way a full save would. Reports whether it changed the row.
+func (r *recurringPaymentRepository) EndRecurringPaymentIfLive(tx *gorm.DB, id uuid.UUID, status models.RecurringPaymentStatus) (bool, error) {
+	res := r.getDB(tx).Model(&models.RecurringPayment{}).
+		Where("id = ? AND status IN ?", id, []models.RecurringPaymentStatus{models.RecurringPaymentStatusActive, models.RecurringPaymentStatusPaused, models.RecurringPaymentStatusCreated}).
+		Updates(map[string]interface{}{"status": status, "next_charge_at": nil})
+	return res.RowsAffected > 0, res.Error
+}
+
+// CloseBillingCycleIfPending closes an open round (status, no retry date, end_at) only while it is still pending.
+func (r *recurringPaymentRepository) CloseBillingCycleIfPending(tx *gorm.DB, cycleID uuid.UUID, status models.BillingCycleStatus) (bool, error) {
+	res := r.getDB(tx).Model(&models.BillingCycle{}).
+		Where("id = ? AND status = ?", cycleID, models.BillingCycleStatusPending).
+		Updates(map[string]interface{}{"status": status, "next_attempt_at": nil, "end_at": gorm.Expr("COALESCE(end_at, now())")})
+	return res.RowsAffected > 0, res.Error
+}
+
+// FindRecurringPaymentsPendingTokenCancel returns the expired / cancelled recurring payments we retired ourselves whose
+// Razorpay token has not been cancelled yet (metadata.gateway_cancel_pending = true), oldest first.
+func (r *recurringPaymentRepository) FindRecurringPaymentsPendingTokenCancel(limit int) ([]models.RecurringPayment, error) {
+	var rps []models.RecurringPayment
+	err := r.db.Where("status IN ? AND token_id IS NOT NULL AND metadata ->> '"+rollingbilling.GatewayCancelPendingKey+"' = 'true'",
+		[]models.RecurringPaymentStatus{models.RecurringPaymentStatusExpired, models.RecurringPaymentStatusCancelled}).
+		Order("updated_at ASC").Limit(limit).Find(&rps).Error
+	return rps, err
+}
+
+// ClearGatewayCancelPending removes the cancellation flag WITHOUT touching updated_at (the push-eligibility query reads
+// updated_at of expired / cancelled payments to find lapsed customers).
+func (r *recurringPaymentRepository) ClearGatewayCancelPending(id uuid.UUID) error {
+	return r.db.Model(&models.RecurringPayment{}).Where("id = ?", id).
+		UpdateColumn("metadata", gorm.Expr("metadata - ?::text", rollingbilling.GatewayCancelPendingKey)).Error
 }
 
 // FindPendingBillingCyclesForRetry finds billing cycles that need retry processing

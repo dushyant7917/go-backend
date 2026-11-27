@@ -33,7 +33,7 @@ type CreateRequest struct {
 	MaxDebitAmount      int64 // cap per later debit (minor units)
 	// start of the first billing cycle: required for recurring, ignored for one-time (which always starts now)
 	StartAt          time.Time
-	BillingFrequency string // weekly ... yearly (a month is DaysPerMonth = 28 days); for one-time it is the length of the access window
+	BillingFrequency string // weekly ... yearly (a billing month is 28 days, see internal/common/rollingbilling); for one-time it is the length of the access window
 
 	// one-time
 	Amount      int64
@@ -75,7 +75,7 @@ type MandateView struct {
 
 // StatusView is the subscription status of a user in an app.
 type StatusView struct {
-	ActiveSubscription bool `json:"active_subscription"` // has a billing cycle covering now
+	ActiveSubscription bool `json:"active_subscription"` // access_valid_until (+24h grace for recurring) is still in the future
 	UsedFreeTrial      bool `json:"used_free_trial"`     // ever completed an authorization
 }
 
@@ -131,7 +131,7 @@ func (s *Service) validateCreate(req CreateRequest) error {
 		}
 		base = req.StartAt
 	}
-	if _, err := NextChargeDueAt(req.BillingFrequency, base); err != nil {
+	if _, err := PlanEnd(req.BillingFrequency, base); err != nil {
 		return fmt.Errorf("%w: billing_frequency: %v", ErrInvalidRequest, err)
 	}
 	return nil
@@ -142,8 +142,8 @@ func (s *Service) createRecurring(ctx context.Context, rg *ResolvedGateway, user
 	switch {
 	case req.AuthorizationAmount < caps.MinAmountMinorUnits:
 		return nil, fmt.Errorf("%w: authorization_amount must be at least %d", ErrInvalidRequest, caps.MinAmountMinorUnits)
-	case req.MaxDebitAmount < s.engine.Policy.MinAttemptAmount:
-		return nil, fmt.Errorf("%w: max_debit_amount must be at least %d", ErrInvalidRequest, s.engine.Policy.MinAttemptAmount)
+	case req.MaxDebitAmount < MinAttemptAmount:
+		return nil, fmt.Errorf("%w: max_debit_amount must be at least %d", ErrInvalidRequest, MinAttemptAmount)
 	case req.MaxDebitAmount < req.AuthorizationAmount:
 		return nil, fmt.Errorf("%w: max_debit_amount (%d) cannot be less than authorization_amount (%d)", ErrInvalidRequest, req.MaxDebitAmount, req.AuthorizationAmount)
 	case caps.MaxMandateAmountMinorUnits > 0 && req.MaxDebitAmount > caps.MaxMandateAmountMinorUnits:
@@ -210,8 +210,8 @@ func (s *Service) createOneTime(ctx context.Context, rg *ResolvedGateway, user *
 	mandateID, cycleID := uuid.New(), uuid.New()
 	merchantID := NewMerchantAutopayID()
 	merchantPaymentID := MerchantPaymentIDFor(cycleID, 1, 0)
-	start := s.now().UTC()                                 // always now: any start_at the client sent is ignored
-	end, _ := NextChargeDueAt(req.BillingFrequency, start) // validated above
+	start := s.now().UTC()                         // always now: any start_at the client sent is ignored
+	end, _ := PlanEnd(req.BillingFrequency, start) // validated above
 
 	session, err := Call(ctx, s.policyFor(rg, ratelimit.Interactive), func(ctx context.Context) (*gateway.OneTimePaymentSession, error) {
 		return rg.Gateway.CreateOneTimePayment(ctx, gateway.OneTimePaymentRequest{

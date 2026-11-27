@@ -2,11 +2,13 @@ package models
 
 import "time"
 
-// Billing cycles are half-open: [start_at, end_at). end_at is the true boundary, the instant the next cycle starts
-// (recurring) or the paid period expires (one-time), so consecutive cycles touch with no gap and no overlap.
+// A billing cycle is one charge ROUND of a recurring mandate: its first attempt at max_amount on start_at, then retries
+// every 3 days down the ladder until a debit succeeds (the round is paid and the next one starts 7 days later) or the
+// second consecutive attempt at the Rs 99 floor fails. end_at is NULL while the round is open and is set when it settles.
+// Cycles no longer decide whether a user has access: autopay_mandates.access_valid_until does.
 //
-// RecurringCycleGrace is the one explicit slack the subscription-status query adds, and only for recurring mandates:
-// if the next cycle's row does not exist yet at the boundary (a late or failed notice cron), a paying subscriber is
-// not cut off at once. One-time payments have no successor cycle and get no grace. Wrongly deactivating a paying
-// subscriber is worse than a day of access, hence the bias.
+// RecurringCycleGrace is the one explicit slack the subscription-status query adds past access_valid_until, and only for
+// recurring mandates: if the next round's row does not exist yet (a late or failed notice cron), a paying subscriber is
+// not cut off at once. One-time payments get no grace. Wrongly deactivating a paying subscriber is worse than a day of
+// access, hence the bias.
 const RecurringCycleGrace = 24 * time.Hour

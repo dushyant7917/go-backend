@@ -11,6 +11,7 @@ import (
 	"go-backend/internal/apps/autopay/ratelimit"
 	"go-backend/internal/common/billingwindow"
 	"go-backend/internal/common/parallel"
+	"go-backend/internal/common/rollingbilling"
 	"go-backend/pkg/utils"
 
 	"github.com/google/uuid"
@@ -77,16 +78,13 @@ func (s *Service) createNextCycle(mandateID uuid.UUID, due time.Time) (uuid.UUID
 		}
 		// another run (or a webhook) may have moved the mandate on since it was selected
 		if m.Status != models.MandateStatusActive || m.NextChargeDueAt == nil || !m.NextChargeDueAt.Equal(due) ||
-			latest == nil || latest.Status != models.BillingCycleStatusPaid {
-			return nil
+			latest == nil || latest.Status == models.BillingCycleStatusAwaitingPayment {
+			return nil // (a closed latest cycle of any kind starts the next round: see the sweeper's H3)
 		}
-		next, err := NextChargeDueAt(m.BillingFrequency, due)
-		if err != nil {
-			return err
-		}
-		amount := s.engine.Policy.AttemptAmount(m.MaxDebitAmount, 1)
+		amount := rollingbilling.AttemptAmount(m.MaxDebitAmount, 1)
+		// a round has no fixed end: its end_at is set when it settles (the next round's start), see Engine.OnChargeSucceeded
 		cycle := &models.AutopayBillingCycle{
-			ID: uuid.New(), AutopayMandateID: m.ID, CycleNumber: latest.CycleNumber + 1, StartAt: due, EndAt: &next, Amount: amount,
+			ID: uuid.New(), AutopayMandateID: m.ID, CycleNumber: latest.CycleNumber + 1, StartAt: due, Amount: amount,
 			NextChargeAttemptAt: &due, CountedChargeAttempts: 1, Status: models.BillingCycleStatusAwaitingPayment, Metadata: utils.Metadata{},
 		}
 		attempt := &models.AutopayChargeAttempt{
@@ -127,8 +125,9 @@ func (s *Service) notifyRetryAttempt(ctx context.Context, rg *ResolvedGateway, m
 	return s.sendNotification(ctx, rg, attemptID)
 }
 
-// createRetryAttempt creates the next attempt under the mandate's row lock. When the cycle has used all its counted
-// attempts it fails the cycle and expires the mandate instead. Returns uuid.Nil when there is nothing to send.
+// createRetryAttempt creates the next attempt of an open round under the mandate's row lock, at the next step of the
+// ladder (it repeats Rs 99 once more after the first failure at the floor; the second one ends the mandate, see
+// Engine.OnChargeFailed). Returns uuid.Nil when there is nothing to send.
 func (s *Service) createRetryAttempt(mandateID uuid.UUID) (uuid.UUID, error) {
 	var attemptID uuid.UUID
 	err := s.inTx(func(tx *gorm.DB) error {
@@ -138,13 +137,6 @@ func (s *Service) createRetryAttempt(mandateID uuid.UUID) (uuid.UUID, error) {
 		}
 		if m.Status != models.MandateStatusActive || cycle == nil || cycle.CycleNumber < 1 || cycle.Status != models.BillingCycleStatusAwaitingPayment {
 			return nil
-		}
-		if cycle.CountedChargeAttempts >= s.engine.Policy.MaxCountedAttempts(cycle) {
-			s.engine.failAllAttempts(m, cycle)
-			if err := s.repo.UpdateBillingCycle(tx, cycle); err != nil {
-				return err
-			}
-			return s.repo.UpdateMandate(tx, m)
 		}
 		// never stack a new attempt on top of one that is still in flight (a concurrent run already created it)
 		if open, err := s.repo.HasOpenChargeAttemptForBillingCycle(cycle.ID); err != nil || open {
@@ -156,7 +148,7 @@ func (s *Service) createRetryAttempt(mandateID uuid.UUID) (uuid.UUID, error) {
 		if err != nil {
 			return err
 		}
-		amount := s.engine.Policy.AttemptAmount(m.MaxDebitAmount, number)
+		amount := rollingbilling.AttemptAmount(m.MaxDebitAmount, number)
 		attempt := &models.AutopayChargeAttempt{
 			ID: uuid.New(), BillingCycleID: cycle.ID, GatewayConfigID: m.GatewayConfigID, AttemptNumber: number, CountsTowardAttemptLimit: true,
 			MerchantPaymentID: MerchantPaymentIDFor(cycle.ID, number, replacement), Status: models.ChargeAttemptStatusAwaitingNotification,
@@ -561,6 +553,10 @@ func (s *Service) SyncFromGateway(ctx context.Context) error {
 
 		// 6. webhook events that were stored but never finished
 		replayErr := s.reprocessWebhookEvents(ctx, rg)
+
+		// 6b. mandates the notice crons can never pick up (a date that is empty or older than their look-back window) are put
+		// back on schedule, after steps 1-6 have applied everything we had missed (see sweeper.go)
+		s.healStaleSchedules(ctx, rg)
 
 		// 7. mandates we retired ourselves are still live at the gateway (and bill a maintenance fee): cancel them there.
 		// After the replay (it may flag late authorizations) and whatever its outcome.

@@ -5,6 +5,7 @@ package models
 import (
 	"time"
 
+	"go-backend/internal/common/rollingbilling"
 	"go-backend/pkg/utils"
 
 	"github.com/google/uuid"
@@ -36,7 +37,7 @@ const (
 // mandate itself (all attempts failed, or it was authorized after we had closed it) while the gateway's mandate is
 // still live. The nightly sync cancels it at the gateway and removes the key; a live mandate keeps costing a
 // maintenance fee and is never charged again.
-const MetadataKeyGatewayCancelPending = "gateway_cancel_pending"
+const MetadataKeyGatewayCancelPending = rollingbilling.GatewayCancelPendingKey
 
 // BillingCycleStatus is autopay_billing_cycles.status.
 type BillingCycleStatus string
@@ -117,29 +118,39 @@ func (c *PaymentGatewayConfig) BeforeCreate(tx *gorm.DB) error {
 
 // AutopayMandate is a recurring mandate or a one-time payment (autopay_mandates).
 type AutopayMandate struct {
-	ID                     uuid.UUID      `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"` // the autopay_mandate_id returned to the client
-	UserID                 uuid.UUID      `gorm:"type:uuid;not null" json:"user_id"`
-	AppName                string         `gorm:"not null;size:100" json:"app_name"`
-	GatewayConfigID        uuid.UUID      `gorm:"type:uuid;not null" json:"gateway_config_id"`
-	PaymentType            PaymentType    `gorm:"type:varchar(30);not null" json:"payment_type"`
-	MerchantAutopayID      string         `gorm:"not null;size:100" json:"merchant_autopay_id"`
-	GatewayMandateID       *string        `gorm:"size:100" json:"gateway_mandate_id,omitempty"`
-	GatewayCustomerID      *string        `gorm:"size:100" json:"gateway_customer_id,omitempty"`
-	Status                 MandateStatus  `gorm:"type:varchar(30);not null;default:'awaiting_authorization'" json:"status"`
-	MaxDebitAmount         int64          `gorm:"not null" json:"max_debit_amount"`
-	Currency               string         `gorm:"type:char(3);not null;default:'INR'" json:"currency"`
-	BillingFrequency       string         `gorm:"not null;size:30" json:"billing_frequency"`
-	StartAt                *time.Time     `json:"start_at"`
-	EndAt                  *time.Time     `json:"end_at"`
-	LastSuccessfulChargeAt *time.Time     `json:"last_successful_charge_at"`
-	NextChargeDueAt        *time.Time     `json:"next_charge_due_at"`
-	Metadata               utils.Metadata `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
-	CreatedAt              time.Time      `json:"created_at"`
-	UpdatedAt              time.Time      `json:"updated_at"`
-	DeletedAt              gorm.DeletedAt `gorm:"index" json:"deleted_at,omitempty"`
+	ID                     uuid.UUID     `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"` // the autopay_mandate_id returned to the client
+	UserID                 uuid.UUID     `gorm:"type:uuid;not null" json:"user_id"`
+	AppName                string        `gorm:"not null;size:100" json:"app_name"`
+	GatewayConfigID        uuid.UUID     `gorm:"type:uuid;not null" json:"gateway_config_id"`
+	PaymentType            PaymentType   `gorm:"type:varchar(30);not null" json:"payment_type"`
+	MerchantAutopayID      string        `gorm:"not null;size:100" json:"merchant_autopay_id"`
+	GatewayMandateID       *string       `gorm:"size:100" json:"gateway_mandate_id,omitempty"`
+	GatewayCustomerID      *string       `gorm:"size:100" json:"gateway_customer_id,omitempty"`
+	Status                 MandateStatus `gorm:"type:varchar(30);not null;default:'awaiting_authorization'" json:"status"`
+	MaxDebitAmount         int64         `gorm:"not null" json:"max_debit_amount"`
+	Currency               string        `gorm:"type:char(3);not null;default:'INR'" json:"currency"`
+	BillingFrequency       string        `gorm:"not null;size:30" json:"billing_frequency"`
+	StartAt                *time.Time    `json:"start_at"`
+	EndAt                  *time.Time    `json:"end_at"`
+	LastSuccessfulChargeAt *time.Time    `json:"last_successful_charge_at"`
+	NextChargeDueAt        *time.Time    `json:"next_charge_due_at"`
+	// AccessValidUntil is how long the user can use the app because of this row: the single input of the subscription-status
+	// query, for recurring mandates and one-time payments alike. Set when the authorization / one-time payment succeeds and
+	// extended by every successful debit (see rollingbilling.ExtendAccess); NULL = no access.
+	AccessValidUntil *time.Time     `json:"access_valid_until"`
+	Metadata         utils.Metadata `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
+	DeletedAt        gorm.DeletedAt `gorm:"index" json:"deleted_at,omitempty"`
 }
 
 func (AutopayMandate) TableName() string { return "autopay_mandates" }
+
+// GatewayCancelPending reports whether the mandate is flagged for cancellation at the gateway (MetadataKeyGatewayCancelPending).
+func (m *AutopayMandate) GatewayCancelPending() bool {
+	v, _ := m.Metadata[MetadataKeyGatewayCancelPending].(bool)
+	return v
+}
 
 func (m *AutopayMandate) BeforeCreate(tx *gorm.DB) error {
 	if m.ID == uuid.Nil {
@@ -154,19 +165,21 @@ func (m *AutopayMandate) IsOneTime() bool { return m.PaymentType == PaymentTypeO
 // AutopayBillingCycle is one billing period of a mandate (CycleNumber 0 = the mandate authorization, or the single
 // one-time payment). Amount is in the parent mandate's currency.
 type AutopayBillingCycle struct {
-	ID                    uuid.UUID          `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"`
-	AutopayMandateID      uuid.UUID          `gorm:"type:uuid;not null" json:"autopay_mandate_id"`
-	CycleNumber           int                `gorm:"not null" json:"cycle_number"`
-	StartAt               time.Time          `gorm:"not null" json:"start_at"`
-	EndAt                 *time.Time         `json:"end_at"`
-	Amount                int64              `gorm:"not null" json:"amount"`
-	LastChargeAttemptAt   *time.Time         `json:"last_charge_attempt_at"`
-	NextChargeAttemptAt   *time.Time         `json:"next_charge_attempt_at"`
-	CountedChargeAttempts int                `gorm:"not null;default:0" json:"counted_charge_attempts"`
-	Status                BillingCycleStatus `gorm:"type:varchar(30);not null;default:'awaiting_payment'" json:"status"`
-	Metadata              utils.Metadata     `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
-	CreatedAt             time.Time          `json:"created_at"`
-	UpdatedAt             time.Time          `json:"updated_at"`
+	ID                    uuid.UUID  `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"`
+	AutopayMandateID      uuid.UUID  `gorm:"type:uuid;not null" json:"autopay_mandate_id"`
+	CycleNumber           int        `gorm:"not null" json:"cycle_number"`
+	StartAt               time.Time  `gorm:"not null" json:"start_at"`
+	EndAt                 *time.Time `json:"end_at"`
+	Amount                int64      `gorm:"not null" json:"amount"`
+	LastChargeAttemptAt   *time.Time `json:"last_charge_attempt_at"`
+	NextChargeAttemptAt   *time.Time `json:"next_charge_attempt_at"`
+	CountedChargeAttempts int        `gorm:"not null;default:0" json:"counted_charge_attempts"`
+	// AccessDays is how many days of access the successful debit of this cycle granted (audit; 0 until it is paid).
+	AccessDays int                `gorm:"not null;default:0" json:"access_days"`
+	Status     BillingCycleStatus `gorm:"type:varchar(30);not null;default:'awaiting_payment'" json:"status"`
+	Metadata   utils.Metadata     `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	CreatedAt  time.Time          `json:"created_at"`
+	UpdatedAt  time.Time          `json:"updated_at"`
 }
 
 func (AutopayBillingCycle) TableName() string { return "autopay_billing_cycles" }

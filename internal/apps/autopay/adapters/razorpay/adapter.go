@@ -133,12 +133,6 @@ func classify(err error, mutating, debit bool) error {
 	return adapterutil.TransportError(err, mutating)
 }
 
-// isCancelNothingToDo recognizes Razorpay's answer to a cancel of a token that is not in a cancellable state
-// (already cancelled, rejected, expired): the mandate is dead either way, so the caller treats it as done.
-func isCancelNothingToDo(e *pkgrazorpay.APIError) bool {
-	return strings.EqualFold(e.Reason, "invalid_mandate_state") || strings.EqualFold(e.Code, "invalid_mandate_state")
-}
-
 // isDuplicateDebit recognizes Razorpay's order-level idempotency rejection: a payment was already created for the order.
 func isDuplicateDebit(e *pkgrazorpay.APIError) bool {
 	d := strings.ToLower(e.Description)
@@ -238,9 +232,9 @@ func (a *Adapter) CancelMandate(ctx context.Context, ref gateway.MandateRef) err
 	if apiErr, ok := pkgrazorpay.AsAPIError(err); ok {
 		code := utils.FirstNonEmpty(apiErr.Reason, apiErr.Code)
 		switch {
-		case isCancelNothingToDo(apiErr): // already cancelled / rejected / expired: the mandate is dead either way
+		case apiErr.IsInvalidMandateState(): // already cancelled / rejected / expired: the mandate is dead either way
 			return gateway.NewError(gateway.ErrorKindAlreadyProcessed, code, apiErr.Description, err)
-		case strings.EqualFold(apiErr.Reason, "concurrent_request_in_progress") || strings.EqualFold(apiErr.Code, "concurrent_request_in_progress"):
+		case apiErr.IsConcurrentRequest():
 			return gateway.NewError(gateway.ErrorKindTransient, code, apiErr.Description, err) // Razorpay: wait 60s and retry
 		}
 	}

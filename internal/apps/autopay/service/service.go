@@ -120,10 +120,6 @@ func (s *Service) mutateAttempt(attemptID uuid.UUID, fn func(State) Effects) err
 		if !fx.Changed {
 			return nil
 		}
-		// EXPERIMENT:cancel-extend-6months (see extendPaidCycleOnCancel)
-		if err := s.extendPaidCycleOnCancel(tx, fx, m, c); err != nil {
-			return err
-		}
 		return s.saveState(tx, st)
 	})
 	if err != nil {
@@ -146,10 +142,6 @@ func (s *Service) mutateMandate(mandateID uuid.UUID, fn func(m *models.AutopayMa
 		fx = fn(m, latest)
 		if !fx.Changed {
 			return nil
-		}
-		// EXPERIMENT:cancel-extend-6months (see extendPaidCycleOnCancel)
-		if err := s.extendPaidCycleOnCancel(tx, fx, m, latest); err != nil {
-			return err
 		}
 		if latest != nil {
 			if err := s.repo.UpdateBillingCycle(tx, latest); err != nil {

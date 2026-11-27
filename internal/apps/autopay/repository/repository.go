@@ -37,6 +37,9 @@ type Repository interface {
 	FindMandateByGatewayMandateID(gatewayConfigID uuid.UUID, gatewayMandateID string) (*models.AutopayMandate, error)
 	FindRecurringMandatesForNewBillingCycle(configID uuid.UUID, windowStart, windowEnd time.Time) ([]models.AutopayMandate, error)
 	FindRecurringMandatesForRetry(configID uuid.UUID, windowStart, windowEnd time.Time) ([]models.AutopayMandate, error)
+	// Stale-schedule sweeper (see Service.healStaleSchedules): active recurring mandates the notice crons can never pick up.
+	FindStaleRecurringMandates(configID uuid.UUID, windowStart, settledBefore, now time.Time, limit int) ([]models.AutopayMandate, error)
+	FindActiveRecurringMandatesPastEnd(configID uuid.UUID, now time.Time, limit int) ([]models.AutopayMandate, error)
 	FindRecurringMandatesAwaitingAuthorization(configID uuid.UUID, createdAfter, createdBefore time.Time) ([]models.AutopayMandate, error)
 	FindMandatesPendingGatewayCancel(configID uuid.UUID) ([]models.AutopayMandate, error)
 
@@ -75,8 +78,6 @@ type Repository interface {
 	// Row locking (call inside a transaction): serializes a webhook racing a cron on the same rows.
 	LockChargeAttemptState(tx *gorm.DB, attemptID uuid.UUID) (*models.AutopayChargeAttempt, *models.AutopayBillingCycle, *models.AutopayMandate, error)
 	LockMandate(tx *gorm.DB, mandateID uuid.UUID) (*models.AutopayMandate, *models.AutopayBillingCycle, error)
-	// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
-	LockLatestPaidBillingCycle(tx *gorm.DB, mandateID uuid.UUID) (*models.AutopayBillingCycle, error)
 	CountNonCountedChargeAttempts(billingCycleID uuid.UUID, attemptNumber int) (int, error)
 
 	// Claims: each returns true only for the single caller that won the race.
@@ -170,7 +171,8 @@ func (r *repository) FindMandateByGatewayMandateID(gatewayConfigID uuid.UUID, ga
 }
 
 // FindRecurringMandatesForNewBillingCycle returns active recurring mandates of the config whose next charge falls in
-// the window, whose latest cycle is paid, and that do not end inside the window.
+// the window, whose latest cycle is closed (paid, or failed/skipped/cancelled on a mandate that is still active: the
+// next round starts either way), and that do not end inside the window.
 func (r *repository) FindRecurringMandatesForNewBillingCycle(configID uuid.UUID, windowStart, windowEnd time.Time) ([]models.AutopayMandate, error) {
 	var ms []models.AutopayMandate
 	err := r.db.Raw(`
@@ -183,10 +185,56 @@ func (r *repository) FindRecurringMandatesForNewBillingCycle(configID uuid.UUID,
 		   AND m.next_charge_due_at >= ? AND m.next_charge_due_at <= ?
 		   AND (m.end_at IS NULL OR m.end_at > ?)
 		   AND (SELECT c.status FROM autopay_billing_cycles c
-		         WHERE c.autopay_mandate_id = m.id ORDER BY c.cycle_number DESC LIMIT 1) = ?`,
+		         WHERE c.autopay_mandate_id = m.id ORDER BY c.cycle_number DESC LIMIT 1) <> ?`,
 		configID, models.PaymentTypeRecurring, models.MandateStatusActive,
-		windowStart, windowEnd, windowEnd, models.BillingCycleStatusPaid,
+		windowStart, windowEnd, windowEnd, models.BillingCycleStatusAwaitingPayment,
 	).Scan(&ms).Error
+	return ms, err
+}
+
+// FindStaleRecurringMandates returns, oldest first, the active recurring mandates of the config that the notice crons
+// would never select again (the finders only look back to windowStart), so they would silently stop billing:
+//   - the latest cycle is closed (paid, or failed/skipped/cancelled on a mandate that is still active), it was closed
+//     before settledBefore (not a transition in progress) and next_charge_due_at is NULL or older than windowStart;
+//   - or the latest cycle (>= 1) is still open with NO live attempt and its next_charge_attempt_at is NULL or older than
+//     windowStart.
+//
+// Mandates already flagged for gateway cancellation and mandates past their own end_at are excluded.
+func (r *repository) FindStaleRecurringMandates(configID uuid.UUID, windowStart, settledBefore, now time.Time, limit int) ([]models.AutopayMandate, error) {
+	var ms []models.AutopayMandate
+	err := r.db.Raw(`
+		SELECT m.*
+		  FROM autopay_mandates m
+		  JOIN LATERAL (SELECT c.* FROM autopay_billing_cycles c WHERE c.autopay_mandate_id = m.id ORDER BY c.cycle_number DESC LIMIT 1) lc ON true
+		 WHERE m.gateway_config_id = ?
+		   AND m.payment_type = ?
+		   AND m.status = ?
+		   AND m.deleted_at IS NULL
+		   AND (m.end_at IS NULL OR m.end_at > ?)
+		   AND COALESCE(m.metadata ->> '`+models.MetadataKeyGatewayCancelPending+`', '') <> 'true'
+		   AND (
+		        (lc.status <> ? AND lc.updated_at <= ? AND (m.next_charge_due_at IS NULL OR m.next_charge_due_at < ?))
+		     OR (lc.status = ? AND lc.cycle_number >= 1 AND (lc.next_charge_attempt_at IS NULL OR lc.next_charge_attempt_at < ?)
+		         AND NOT EXISTS (SELECT 1 FROM autopay_charge_attempts a
+		                          WHERE a.billing_cycle_id = lc.id
+		                            AND a.status IN ('awaiting_notification','notification_delivered','debit_submitted')))
+		   )
+		 ORDER BY CASE WHEN lc.status = ? THEN lc.next_charge_attempt_at ELSE m.next_charge_due_at END ASC NULLS FIRST
+		 LIMIT ?`,
+		configID, models.PaymentTypeRecurring, models.MandateStatusActive, now,
+		models.BillingCycleStatusAwaitingPayment, settledBefore, windowStart,
+		models.BillingCycleStatusAwaitingPayment, windowStart,
+		models.BillingCycleStatusAwaitingPayment, limit,
+	).Scan(&ms).Error
+	return ms, err
+}
+
+// FindActiveRecurringMandatesPastEnd returns active recurring mandates whose own end_at (the expiry sent to the gateway)
+// has passed: the gateway has ended them, so they are expired here instead of being rescheduled.
+func (r *repository) FindActiveRecurringMandatesPastEnd(configID uuid.UUID, now time.Time, limit int) ([]models.AutopayMandate, error) {
+	var ms []models.AutopayMandate
+	err := r.db.Where("gateway_config_id = ? AND payment_type = ? AND status = ? AND deleted_at IS NULL AND end_at IS NOT NULL AND end_at <= ?",
+		configID, models.PaymentTypeRecurring, models.MandateStatusActive, now).Order("end_at ASC").Limit(limit).Find(&ms).Error
 	return ms, err
 }
 
@@ -232,21 +280,20 @@ func (r *repository) FindMandatesPendingGatewayCancel(configID uuid.UUID) ([]mod
 	return ms, err
 }
 
-// IsSubscriptionActive: cycle 0 must be paid; cycles >= 1 may be paid or awaiting payment. Cycles are half-open
-// [start_at, end_at); only recurring mandates get models.RecurringCycleGrace past end_at (a missing next cycle row
-// must not cut a paying subscriber off); one-time payments end exactly at end_at.
+// IsSubscriptionActive reports whether the user has access to the app: one query on the mandates, for recurring
+// mandates and one-time payments alike. access_valid_until is set when the authorization / one-time payment succeeds and
+// extended by every successful debit (see Engine.grantAccess); a NULL value means no access. Only recurring mandates get
+// models.RecurringCycleGrace past it (a late notice cron must not cut a paying subscriber off at once); one-time
+// payments end exactly at access_valid_until.
 func (r *repository) IsSubscriptionActive(userID uuid.UUID, appName string, now time.Time) (bool, error) {
 	var count int64
 	err := r.db.Raw(`
 		SELECT COUNT(*)
-		  FROM autopay_billing_cycles c
-		  JOIN autopay_mandates m ON m.id = c.autopay_mandate_id
+		  FROM autopay_mandates m
 		 WHERE m.user_id = ? AND m.app_name = ? AND m.deleted_at IS NULL
-		   AND c.start_at <= ? AND (c.end_at > ? OR (m.payment_type = ? AND c.end_at > ?))
-		   AND ((c.cycle_number = 0 AND c.status = ?) OR (c.cycle_number >= 1 AND c.status IN ?))`,
-		userID, appName, now, now, models.PaymentTypeRecurring, now.Add(-models.RecurringCycleGrace),
-		models.BillingCycleStatusPaid,
-		[]models.BillingCycleStatus{models.BillingCycleStatusPaid, models.BillingCycleStatusAwaitingPayment},
+		   AND m.access_valid_until IS NOT NULL
+		   AND (m.access_valid_until > ? OR (m.payment_type = ? AND m.access_valid_until > ?))`,
+		userID, appName, now, models.PaymentTypeRecurring, now.Add(-models.RecurringCycleGrace),
 	).Scan(&count).Error
 	return count > 0, err
 }
@@ -582,23 +629,6 @@ func (r *repository) LockMandate(tx *gorm.DB, mandateID uuid.UUID) (*models.Auto
 		return nil, nil, err
 	}
 	return &m, &c, nil
-}
-
-// LockLatestPaidBillingCycle loads the paid cycle with the highest cycle number (nil when there is none) with
-// SELECT ... FOR UPDATE. Call it inside a transaction.
-// EXPERIMENT:cancel-extend-6months (ad hoc, temporary): only used to stretch the last paid cycle when a user cancels.
-func (r *repository) LockLatestPaidBillingCycle(tx *gorm.DB, mandateID uuid.UUID) (*models.AutopayBillingCycle, error) {
-	var c models.AutopayBillingCycle
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("autopay_mandate_id = ? AND status = ?", mandateID, models.BillingCycleStatusPaid).
-		Order("cycle_number DESC").First(&c).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &c, nil
 }
 
 // CountNonCountedChargeAttempts counts the gateway_unavailable attempts of a cycle that have the given number, so a

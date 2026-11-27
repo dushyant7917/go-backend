@@ -1,0 +1,545 @@
+package service
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"go-backend/internal/common/rollingbilling"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	clientModels "go-backend/internal/apps/razorpay/config/models"
+	configRepo "go-backend/internal/apps/razorpay/config/repository"
+	"go-backend/internal/apps/razorpay/recurring_payment/models"
+	repo "go-backend/internal/apps/razorpay/recurring_payment/repository"
+	userModels "go-backend/internal/apps/user/models"
+	userRepo "go-backend/internal/apps/user/repository"
+	pkgrazorpay "go-backend/pkg/razorpay"
+	"go-backend/pkg/utils"
+
+	"github.com/google/uuid"
+	razorpay "github.com/razorpay/razorpay-go"
+	"golang.org/x/time/rate"
+	"gorm.io/gorm"
+)
+
+// ---- fakes ----------------------------------------------------------------------------------------------------------
+
+type endedCall struct {
+	id     uuid.UUID
+	status models.RecurringPaymentStatus
+}
+type closedCall struct {
+	id     uuid.UUID
+	status models.BillingCycleStatus
+}
+
+type sweepRepo struct {
+	repo.RecurringPaymentRepository
+	mu sync.Mutex
+
+	stale     []models.RecurringPayment
+	pastEnd   []models.RecurringPayment
+	pending   []models.RecurringPayment // flagged for token cancellation
+	cycles    map[uuid.UUID]*models.BillingCycle
+	attempts  map[uuid.UUID][]models.PaymentAttempt
+	staleCall struct{ limit int }
+
+	movedNextCharge  []uuid.UUID
+	movedNextAttempt []uuid.UUID
+	cleared          []uuid.UUID
+	savedRPs         []*models.RecurringPayment
+	ended            []endedCall // targeted EndRecurringPaymentIfLive writes (the sweeper)
+	closedCycles     []closedCall
+	savedCycles      []*models.BillingCycle
+	staleResult      bool // what the conditional updates report (false = someone else moved it first)
+}
+
+func newSweepRepo() *sweepRepo {
+	return &sweepRepo{cycles: map[uuid.UUID]*models.BillingCycle{}, attempts: map[uuid.UUID][]models.PaymentAttempt{}, staleResult: true}
+}
+
+func (r *sweepRepo) FindStaleRecurringPayments(_, _, _ time.Time, limit int) ([]models.RecurringPayment, error) {
+	r.staleCall.limit = limit
+	return r.stale, nil
+}
+func (r *sweepRepo) FindActiveRecurringPaymentsPastEnd(time.Time, int) ([]models.RecurringPayment, error) {
+	return r.pastEnd, nil
+}
+func (r *sweepRepo) FindRecurringPaymentsPendingTokenCancel(int) ([]models.RecurringPayment, error) {
+	return r.pending, nil
+}
+func (r *sweepRepo) EndRecurringPaymentIfLive(_ *gorm.DB, id uuid.UUID, status models.RecurringPaymentStatus) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ended = append(r.ended, endedCall{id, status})
+	return true, nil
+}
+func (r *sweepRepo) CloseBillingCycleIfPending(_ *gorm.DB, id uuid.UUID, status models.BillingCycleStatus) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closedCycles = append(r.closedCycles, closedCall{id, status})
+	return true, nil
+}
+func (r *sweepRepo) FindBillingCycleByID(id uuid.UUID) (*models.BillingCycle, error) {
+	for _, c := range r.cycles {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return nil, gorm.ErrRecordNotFound
+}
+func (r *sweepRepo) FindRecurringPaymentByID(id uuid.UUID) (*models.RecurringPayment, error) {
+	for i := range r.stale {
+		if r.stale[i].ID == id {
+			cp := r.stale[i]
+			return &cp, nil
+		}
+	}
+	return nil, gorm.ErrRecordNotFound
+}
+func (r *sweepRepo) FindRecurringPaymentByTokenID(token string) (*models.RecurringPayment, error) {
+	for i := range r.stale {
+		if r.stale[i].TokenID != nil && *r.stale[i].TokenID == token {
+			return &r.stale[i], nil
+		}
+	}
+	return nil, gorm.ErrRecordNotFound
+}
+func (r *sweepRepo) FindLatestBillingCycleByRecurringPayment(id uuid.UUID) (*models.BillingCycle, error) {
+	if c, ok := r.cycles[id]; ok {
+		return c, nil
+	}
+	return nil, gorm.ErrRecordNotFound
+}
+func (r *sweepRepo) FindPaymentAttemptsByBillingCycle(id uuid.UUID) ([]models.PaymentAttempt, error) {
+	return r.attempts[id], nil
+}
+func (r *sweepRepo) SetNextChargeAtIfStale(id uuid.UUID, _, _ time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.staleResult {
+		r.movedNextCharge = append(r.movedNextCharge, id)
+	}
+	return r.staleResult, nil
+}
+func (r *sweepRepo) SetCycleNextAttemptAtIfStale(id uuid.UUID, _, _ time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.staleResult {
+		r.movedNextAttempt = append(r.movedNextAttempt, id)
+	}
+	return r.staleResult, nil
+}
+func (r *sweepRepo) ClearGatewayCancelPending(id uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cleared = append(r.cleared, id)
+	return nil
+}
+func (*sweepRepo) BeginTransaction() *gorm.DB         { return nil }
+func (*sweepRepo) CommitTransaction(*gorm.DB) error   { return nil }
+func (*sweepRepo) RollbackTransaction(*gorm.DB) error { return nil }
+func (r *sweepRepo) UpdateRecurringPayment(_ *gorm.DB, rp *models.RecurringPayment) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := *rp
+	r.savedRPs = append(r.savedRPs, &cp)
+	return nil
+}
+func (r *sweepRepo) UpdateBillingCycle(_ *gorm.DB, bc *models.BillingCycle) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := *bc
+	r.savedCycles = append(r.savedCycles, &cp)
+	return nil
+}
+
+type fakeConfigs struct {
+	configRepo.RazorpayConfigRepository
+}
+
+func (fakeConfigs) FindByAppNameAndEnv(app, env string) (*clientModels.RazorpayConfig, error) {
+	return &clientModels.RazorpayConfig{AppName: app, Environment: env, RazorpayKeyID: "k", RazorpayKeySecret: "s"}, nil
+}
+
+type fakeToken struct {
+	pkgrazorpay.Client
+	mu          sync.Mutex
+	fetch       func(customer, token string) (*pkgrazorpay.Token, error)
+	cancel      func(customer, token string) (string, error)
+	cancelCalls int
+	fetchCalls  int
+}
+
+func (f *fakeToken) FetchToken(_ context.Context, customer, token string) (*pkgrazorpay.Token, error) {
+	f.mu.Lock()
+	f.fetchCalls++
+	f.mu.Unlock()
+	if f.fetch != nil {
+		return f.fetch(customer, token)
+	}
+	return &pkgrazorpay.Token{ID: token, Status: "confirmed"}, nil
+}
+func (f *fakeToken) CancelToken(_ context.Context, customer, token string) (string, error) {
+	f.mu.Lock()
+	f.cancelCalls++
+	f.mu.Unlock()
+	if f.cancel != nil {
+		return f.cancel(customer, token)
+	}
+	return "cancellation_initiated", nil
+}
+
+func newSweepService(t *testing.T, r *sweepRepo, tok *fakeToken) *recurringPaymentService {
+	t.Helper()
+	old := tokenCallRetryDelays
+	tokenCallRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { tokenCallRetryDelays = old })
+	return &recurringPaymentService{
+		repo: r, configRepo: fakeConfigs{}, userRepo: failingUserRepo{},
+		clientCache: map[string]*razorpay.Client{}, configCache: map[string]*clientModels.RazorpayConfig{},
+		orderLimiter: rate.NewLimiter(rate.Inf, 1), paymentLimiter: rate.NewLimiter(rate.Inf, 1),
+		newTokenClient: func(pkgrazorpay.Credentials) pkgrazorpay.Client { return tok },
+	}
+}
+
+func activePayment(cycleStatus models.BillingCycleStatus, cycleNumber int) (models.RecurringPayment, *models.BillingCycle) {
+	token, customer := "tok_"+uuid.NewString(), "cust_"+uuid.NewString()
+	rp := models.RecurringPayment{ID: uuid.New(), AppName: "app", Status: models.RecurringPaymentStatusActive, TokenID: &token, RazorpayCustomerID: &customer, MaxAmount: 29900, Frequency: "monthly", Metadata: utils.Metadata{}}
+	bc := &models.BillingCycle{ID: uuid.New(), RecurringPaymentID: rp.ID, CycleNumber: cycleNumber, Status: cycleStatus}
+	return rp, bc
+}
+
+func apiError(status int, code, reason string) error {
+	return &pkgrazorpay.APIError{HTTPStatus: status, Code: code, Reason: reason, Description: reason}
+}
+
+// ---- stale-schedule sweeper -----------------------------------------------------------------------------------------
+
+func TestHealStaleSchedulesPutsEachKindBackOnSchedule(t *testing.T) {
+	r := newSweepRepo()
+	h1, c1 := activePayment(models.BillingCycleStatusPaid, 2)
+	h2, c2 := activePayment(models.BillingCycleStatusPending, 2)
+	h3, c3 := activePayment(models.BillingCycleStatusFailed, 2)
+	r.stale = []models.RecurringPayment{h1, h2, h3}
+	r.cycles[h1.ID], r.cycles[h2.ID], r.cycles[h3.ID] = c1, c2, c3
+	svc := newSweepService(t, r, &fakeToken{})
+
+	if err := svc.HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	has := func(ids []uuid.UUID, id uuid.UUID) bool {
+		for _, x := range ids {
+			if x == id {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(r.movedNextCharge, h1.ID) || !has(r.movedNextCharge, h3.ID) || len(r.movedNextCharge) != 2 {
+		t.Errorf("H1 and H3 move next_charge_at: %v", r.movedNextCharge)
+	}
+	if !has(r.movedNextAttempt, c2.ID) || len(r.movedNextAttempt) != 1 {
+		t.Errorf("H2 moves the pending cycle's next_attempt_at: %v", r.movedNextAttempt)
+	}
+}
+
+func TestHealStaleSchedulesAppliesWhatRazorpayReportsInsteadOfHealing(t *testing.T) {
+	for status, want := range map[string]models.RecurringPaymentStatus{
+		"cancelled":              models.RecurringPaymentStatusCancelled,
+		"cancellation_initiated": models.RecurringPaymentStatusCancelled,
+		"expired":                models.RecurringPaymentStatusExpired,
+		"rejected":               models.RecurringPaymentStatusExpired,
+	} {
+		r := newSweepRepo()
+		rp, bc := activePayment(models.BillingCycleStatusPending, 3)
+		r.stale = []models.RecurringPayment{rp}
+		r.cycles[rp.ID] = bc
+		svc := newSweepService(t, r, &fakeToken{fetch: func(_, tok string) (*pkgrazorpay.Token, error) {
+			return &pkgrazorpay.Token{ID: tok, Status: status}, nil
+		}})
+		if err := svc.HealStaleSchedules(); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.movedNextCharge)+len(r.movedNextAttempt) != 0 {
+			t.Errorf("%s token: a dead token must not be healed", status)
+		}
+		if len(r.ended) != 1 || r.ended[0].status != want {
+			t.Errorf("%s token: want the payment %s locally, got %+v", status, want, r.ended)
+		}
+		if len(r.closedCycles) != 1 || r.closedCycles[0].status == models.BillingCycleStatusPending {
+			t.Errorf("%s token: the open round must be closed, got %+v", status, r.closedCycles)
+		}
+		if len(r.savedRPs) != 0 {
+			t.Errorf("%s token: the sweeper must write only the columns it changes, not save its stale copy", status)
+		}
+	}
+}
+
+func TestHealStaleSchedulesSkipsWhatItCannotBeSureAbout(t *testing.T) {
+	paused, errCase := &fakeToken{fetch: func(_, tok string) (*pkgrazorpay.Token, error) {
+		return &pkgrazorpay.Token{ID: tok, Status: "paused"}, nil
+	}},
+		&fakeToken{fetch: func(_, _ string) (*pkgrazorpay.Token, error) {
+			return nil, apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "nope")
+		}}
+	for name, tok := range map[string]*fakeToken{"a paused token": paused, "a token that cannot be fetched": errCase} {
+		r := newSweepRepo()
+		rp, bc := activePayment(models.BillingCycleStatusPaid, 2)
+		r.stale = []models.RecurringPayment{rp}
+		r.cycles[rp.ID] = bc
+		svc := newSweepService(t, r, tok)
+		if err := svc.HealStaleSchedules(); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.movedNextCharge) != 0 || len(r.savedRPs) != 0 || len(r.ended) != 0 {
+			t.Errorf("%s: must be left alone, moved=%v saved=%d ended=%d", name, r.movedNextCharge, len(r.savedRPs), len(r.ended))
+		}
+	}
+	// a payment without a token or customer id can never be checked: not healed
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPaid, 2)
+	rp.TokenID = nil
+	r.stale, r.cycles[rp.ID] = []models.RecurringPayment{rp}, bc
+	if err := newSweepService(t, r, &fakeToken{}).HealStaleSchedules(); err != nil || len(r.movedNextCharge) != 0 {
+		t.Fatalf("a payment without a token must not be healed: %v %v", err, r.movedNextCharge)
+	}
+}
+
+func TestHealStaleSchedulesLetsAConcurrentMoveWin(t *testing.T) {
+	r := newSweepRepo()
+	r.staleResult = false // a webhook / cron moved it between the select and the update
+	rp, bc := activePayment(models.BillingCycleStatusPaid, 2)
+	r.stale, r.cycles[rp.ID] = []models.RecurringPayment{rp}, bc
+	if err := newSweepService(t, r, &fakeToken{}).HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.movedNextCharge) != 0 {
+		t.Fatal("nothing may be reported as moved when the conditional update did not apply")
+	}
+}
+
+func TestHealStaleSchedulesIsBoundedPerRun(t *testing.T) {
+	old := staleScheduleBatch
+	staleScheduleBatch = 2
+	t.Cleanup(func() { staleScheduleBatch = old })
+	r := newSweepRepo()
+	for i := 0; i < 3; i++ { // 3 stale: one more than the batch
+		rp, bc := activePayment(models.BillingCycleStatusPaid, 2)
+		r.stale = append(r.stale, rp)
+		r.cycles[rp.ID] = bc
+	}
+	if err := newSweepService(t, r, &fakeToken{}).HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	if r.staleCall.limit != 3 {
+		t.Errorf("must ask for batch+1 to detect a backlog, asked for %d", r.staleCall.limit)
+	}
+	if len(r.movedNextCharge) != 2 {
+		t.Errorf("one run heals one batch, healed %d", len(r.movedNextCharge))
+	}
+}
+
+func TestHealStaleSchedulesExpiresAPaymentPastItsOwnEnd(t *testing.T) {
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPending, 2)
+	r.pastEnd = []models.RecurringPayment{rp}
+	r.cycles[rp.ID] = bc
+	if err := newSweepService(t, r, &fakeToken{}).HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.ended) != 1 || r.ended[0].status != models.RecurringPaymentStatusExpired {
+		t.Fatalf("a payment past its own end must be expired, got %+v", r.ended)
+	}
+}
+
+// ---- token cancellation ---------------------------------------------------------------------------------------------
+
+func TestCancelRetiredTokensOutcomes(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		wantCleared bool
+		wantCalls   int
+	}{
+		{"cancelled", nil, true, 1},
+		{"already gone (invalid_mandate_state)", apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "invalid_mandate_state"), true, 1},
+		{"rejected by Razorpay: kept for a human", apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "something_else"), false, 1},
+		{"a gateway outage is retried (3 tries) then kept", apiError(http.StatusServiceUnavailable, "SERVER_ERROR", "down"), false, 3},
+		{"a transport error is retried then kept", errors.New("connection reset"), false, 3},
+		{"concurrent request is retried", apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "concurrent_request_in_progress"), false, 3},
+	}
+	for _, c := range cases {
+		r := newSweepRepo()
+		rp, _ := activePayment(models.BillingCycleStatusPaid, 2)
+		rp.Status = models.RecurringPaymentStatusExpired
+		rp.Metadata[rollingbilling.GatewayCancelPendingKey] = true
+		r.pending = []models.RecurringPayment{rp}
+		tok := &fakeToken{cancel: func(_, _ string) (string, error) { return "", c.err }}
+		if err := newSweepService(t, r, tok).CancelRetiredTokens(); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(r.cleared) == 1; got != c.wantCleared {
+			t.Errorf("%s: flag cleared = %v, want %v", c.name, got, c.wantCleared)
+		}
+		if tok.cancelCalls != c.wantCalls {
+			t.Errorf("%s: %d cancel calls, want %d", c.name, tok.cancelCalls, c.wantCalls)
+		}
+	}
+}
+
+func TestCancelRetiredTokensClearsTheFlagWhenThereIsNothingToCancel(t *testing.T) {
+	r := newSweepRepo()
+	rp, _ := activePayment(models.BillingCycleStatusPaid, 2)
+	rp.TokenID = nil
+	r.pending = []models.RecurringPayment{rp}
+	tok := &fakeToken{}
+	if err := newSweepService(t, r, tok).CancelRetiredTokens(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.cleared) != 1 || tok.cancelCalls != 0 {
+		t.Fatalf("no token: the flag is cleared without a Razorpay call, cleared=%d calls=%d", len(r.cleared), tok.cancelCalls)
+	}
+}
+
+func TestExpiryFlagsTheTokenForCancellation(t *testing.T) {
+	bc := &models.BillingCycle{Status: models.BillingCycleStatusPending}
+	rp := &models.RecurringPayment{Status: models.RecurringPaymentStatusActive}
+	failCycleAndExpire(bc, rp) // metadata starts nil: must be created
+	if rp.Metadata[rollingbilling.GatewayCancelPendingKey] != true {
+		t.Fatalf("the token must be flagged for cancellation: %v", rp.Metadata)
+	}
+}
+
+// ---- a paused token ends the payment and is cancelled at Razorpay ----------------------------------------------------------
+
+func signedWebhook(payload []byte) string {
+	mac := hmac.New(sha256.New, []byte("")) // the fake config has an empty webhook secret
+	mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestACancelledTokenEndsThePaymentWithoutACancellationFlag(t *testing.T) {
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPending, 3)
+	r.stale = []models.RecurringPayment{rp}
+	r.cycles[rp.ID] = bc
+	payload := []byte(`{"event":"token.cancelled","payload":{"token":{"entity":{"id":"` + *rp.TokenID + `"}}}}`)
+	if err := newSweepService(t, r, &fakeToken{}).HandleWebhook(payload, signedWebhook(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.savedRPs) != 1 || r.savedRPs[0].Status != models.RecurringPaymentStatusCancelled || r.savedRPs[0].Metadata[rollingbilling.GatewayCancelPendingKey] == true {
+		t.Fatalf("a cancelled token is already cancelled at Razorpay: no flag, got %+v", r.savedRPs)
+	}
+}
+
+// ---- a paused token: the payment is marked paused (nothing is cancelled), and resumes with a confirmed token ------------------
+
+func tokenWebhook(event, token string, extra string) ([]byte, string) {
+	payload := []byte(`{"event":"` + event + `","payload":{"token":{"entity":{"id":"` + token + `"` + extra + `}}}}`)
+	return payload, signedWebhook(payload)
+}
+
+func TestAPausedTokenMarksThePaymentPausedAndCancelsNothing(t *testing.T) {
+	r := newSweepRepo()
+	next := time.Now().UTC().Add(5 * 24 * time.Hour)
+	rp, bc := activePayment(models.BillingCycleStatusPending, 3)
+	rp.NextChargeAt = &next
+	r.stale = []models.RecurringPayment{rp}
+	r.cycles[rp.ID] = bc
+	svc := newSweepService(t, r, &fakeToken{})
+
+	payload, sig := tokenWebhook("token.paused", *rp.TokenID, "")
+	if err := svc.HandleWebhook(payload, sig); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.savedRPs) != 1 || r.savedRPs[0].Status != models.RecurringPaymentStatusPaused {
+		t.Fatalf("the payment must be saved as paused: %+v", r.savedRPs)
+	}
+	got := r.savedRPs[0]
+	if got.NextChargeAt == nil || !got.NextChargeAt.Equal(next) {
+		t.Fatalf("a pause keeps the schedule so a resume continues where it stopped: %v", got.NextChargeAt)
+	}
+	if got.Metadata[rollingbilling.GatewayCancelPendingKey] == true {
+		t.Fatal("a pause must not flag the token for cancellation")
+	}
+	if len(r.savedCycles) != 0 || len(r.closedCycles) != 0 || len(r.ended) != 0 {
+		t.Fatal("a pause must not close the open round or end the payment")
+	}
+
+	// a payment that is not active is left as it is: the event is idempotent and never revives or relabels one that ended
+	for _, status := range []models.RecurringPaymentStatus{models.RecurringPaymentStatusPaused, models.RecurringPaymentStatusCancelled, models.RecurringPaymentStatusExpired} {
+		r2 := newSweepRepo()
+		rp2, bc2 := activePayment(models.BillingCycleStatusPaid, 2)
+		rp2.Status = status
+		r2.stale = []models.RecurringPayment{rp2}
+		r2.cycles[rp2.ID] = bc2
+		payload, sig := tokenWebhook("token.paused", *rp2.TokenID, "")
+		if err := newSweepService(t, r2, &fakeToken{}).HandleWebhook(payload, sig); err != nil {
+			t.Fatal(err)
+		}
+		if len(r2.savedRPs) != 0 {
+			t.Errorf("a %s payment must be left alone by token.paused", status)
+		}
+	}
+}
+
+func TestAConfirmedTokenResumesAPausedPayment(t *testing.T) {
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPending, 3)
+	rp.Status = models.RecurringPaymentStatusPaused
+	r.stale = []models.RecurringPayment{rp}
+	r.cycles[rp.ID] = bc
+	payload, sig := tokenWebhook("token.confirmed", *rp.TokenID, `,"recurring":true,"customer_id":"`+*rp.RazorpayCustomerID+`"`)
+	if err := newSweepService(t, r, &fakeToken{}).HandleWebhook(payload, sig); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.savedRPs) != 1 || r.savedRPs[0].Status != models.RecurringPaymentStatusActive {
+		t.Fatalf("a confirmed token must resume a paused payment: %+v", r.savedRPs)
+	}
+
+	// for an active payment the same event changes nothing (it is the idempotent authorization case)
+	r2 := newSweepRepo()
+	rp2, bc2 := activePayment(models.BillingCycleStatusPending, 3)
+	r2.stale = []models.RecurringPayment{rp2}
+	r2.cycles[rp2.ID] = bc2
+	payload2, sig2 := tokenWebhook("token.confirmed", *rp2.TokenID, `,"recurring":true,"customer_id":"`+*rp2.RazorpayCustomerID+`"`)
+	if err := newSweepService(t, r2, &fakeToken{}).HandleWebhook(payload2, sig2); err != nil {
+		t.Fatal(err)
+	}
+	if len(r2.savedRPs) != 0 {
+		t.Fatal("token.confirmed on an active payment must change nothing")
+	}
+}
+
+// A paused mandate cannot be debited: the charge cron leaves its attempt alone (no Razorpay call), and charges it after a resume.
+func TestThePausedPaymentIsNotCharged(t *testing.T) {
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPending, 3)
+	rp.Status = models.RecurringPaymentStatusPaused
+	r.stale = []models.RecurringPayment{rp}
+	r.cycles[rp.ID] = bc
+	svc := newSweepService(t, r, &fakeToken{})
+	svc.userRepo = okUserRepo{}
+	order := "order_1"
+	pa := models.PaymentAttempt{ID: uuid.New(), BillingCycleID: bc.ID, RazorpayOrderID: &order, Status: models.PaymentAttemptStatusCreated, Amount: 29900}
+	// no Razorpay client is configured in the test: reaching the order fetch would panic or fail
+	if err := svc.createRazorpayRecurringPayment(pa); err != nil {
+		t.Fatalf("a paused payment must be skipped without error, got %v", err)
+	}
+	if len(r.savedRPs) != 0 || len(r.savedCycles) != 0 {
+		t.Fatal("a skipped charge must change nothing")
+	}
+}
+
+// okUserRepo finds a user (the charge path needs one).
+type okUserRepo struct{ userRepo.UserRepository }
+
+func (okUserRepo) FindByID(id uuid.UUID) (*userModels.User, error) {
+	return &userModels.User{ID: id}, nil
+}

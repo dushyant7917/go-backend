@@ -6,7 +6,7 @@ import (
 
 	"go-backend/internal/apps/autopay/gateway"
 	"go-backend/internal/apps/autopay/models"
-	"go-backend/internal/common/billingwindow"
+	"go-backend/internal/common/rollingbilling"
 	"go-backend/pkg/utils"
 )
 
@@ -24,13 +24,12 @@ import (
 //     collected twice;
 //   - cancelled / expired mandates are absorbing.
 type Engine struct {
-	Policy RetryPolicy
-	Now    func() time.Time // UTC
+	Now func() time.Time // UTC
 }
 
-// NewEngine returns an Engine with the default retry policy and the real clock.
+// NewEngine returns an Engine with the real clock. The billing policy is in internal/common/rollingbilling.
 func NewEngine() *Engine {
-	return &Engine{Policy: DefaultRetryPolicy(), Now: func() time.Time { return time.Now().UTC() }}
+	return &Engine{Now: func() time.Time { return time.Now().UTC() }}
 }
 
 // State is the entity bundle a charge-related input applies to.
@@ -152,48 +151,38 @@ func (e *Engine) OnChargeSucceeded(s State, laterAttemptExists bool) Effects {
 		c.LastChargeAttemptAt = &now
 		c.Amount = a.Amount // the cycle amount is what was actually debited
 		m.LastSuccessfulChargeAt = &now
+		e.grantAccess(m, c, a.Amount, now)
 		if !mandateEnded(m) {
-			if alert := e.scheduleNextCharge(m, c, a, now); alert != "" {
-				fx.Alert = joinAlerts(fx.Alert, alert)
-			}
+			// the next round starts SuccessIntervalDays after the success; this round ends then
+			next := rollingbilling.NextRoundAt(now)
+			m.NextChargeDueAt = &next
+			c.EndAt = &next
+		} else {
+			c.EndAt = &now
 		}
 		fx.Charged = true
 	case models.BillingCycleStatusPaid:
-		// paid by another attempt (the correction case above already alerted) or already settled
+		// another attempt already paid this cycle, so the customer has paid twice: the money moved, so its access is granted
+		// too (the same rule as the old Razorpay stack and the backfill's replay) and a human is asked to consider a refund
+		e.grantAccess(m, c, a.Amount, now)
+		if !wasFailed { // (a written-off attempt turning out paid was already alerted above)
+			fx.Alert = joinAlerts(fx.Alert, fmt.Sprintf("autopay attempt %s was debited but cycle %s was already paid by another attempt: the customer may have been charged twice and need a refund", a.MerchantPaymentID, c.ID))
+		}
 	default:
+		// the customer paid on a cycle we had closed: the money moved, so the access it buys is granted too
+		e.grantAccess(m, c, a.Amount, now)
 		fx.Alert = joinAlerts(fx.Alert, fmt.Sprintf("autopay attempt %s was debited but cycle %s is %s: the money moved on a closed cycle", a.MerchantPaymentID, c.ID, c.Status))
 	}
 	return fx
 }
 
-// scheduleNextCharge sets the mandate's next billing date after a paid cycle. A plan longer than a month that only
-// succeeded on a retry gets a shorter tenure (see ShortenedTenureDays); a monthly plan never does. It returns a
-// non-empty alert (for a human) when the date cannot be computed, or when it is already so far in the past that the
-// notify crons will never pick the mandate up again (see the check below).
-func (e *Engine) scheduleNextCharge(m *models.AutopayMandate, c *models.AutopayBillingCycle, a *models.AutopayChargeAttempt, now time.Time) string {
-	base := now
-	if m.NextChargeDueAt != nil {
-		base = *m.NextChargeDueAt
-	}
-	next, err := NextChargeDueAt(m.BillingFrequency, base)
-	if err != nil {
-		return err.Error()
-	}
-	if days, shortened := ShortenedTenureDays(m.BillingFrequency, a.AttemptNumber, a.CountsTowardAttemptLimit); shortened {
-		next = c.StartAt.AddDate(0, 0, days).UTC()
-		c.EndAt = &next
-	}
-	m.NextChargeDueAt = &next
-	// A success recorded very late (the webhook was missed and the sync could not settle it for days, or the debit sat
-	// pending at the bank) can leave the next billing date behind the notify crons' window (billingwindow.Bounds): the
-	// mandate would stay active but never be notified or billed again, silently. The date is kept as computed; a human
-	// has to move next_charge_due_at to a future date. The shorter the tenure (a late retry attempt), the less lateness
-	// it takes.
-	if windowStart, _ := billingwindow.Bounds(now); next.Before(windowStart) {
-		return fmt.Sprintf("autopay mandate %s: attempt %s (cycle %s, attempt %d) was recorded so late that the next billing date %s is already before the notify window (%s): the notify crons will never pick this mandate up again, so it will stop billing. Set next_charge_due_at to a future date by hand",
-			m.ID, a.MerchantPaymentID, c.ID, a.AttemptNumber, next.Format(time.RFC3339), windowStart.Format(time.RFC3339))
-	}
-	return ""
+// grantAccess extends the mandate's access by what a successful debit of amount buys (rollingbilling.AccessDays) and
+// records the days on the cycle. Access is extended even on a mandate that has since ended: the customer paid for it.
+func (e *Engine) grantAccess(m *models.AutopayMandate, c *models.AutopayBillingCycle, amount int64, now time.Time) {
+	days := rollingbilling.AccessDays(m.BillingFrequency, amount, m.MaxDebitAmount)
+	until := rollingbilling.ExtendAccess(m.AccessValidUntil, now, days)
+	m.AccessValidUntil = &until
+	c.AccessDays += days // a cycle that was paid twice carries both grants
 }
 
 // OnChargeFailed applies a failed debit, a failed notification or a failed authorization.
@@ -235,10 +224,13 @@ func (e *Engine) OnChargeFailed(s State, f Failure) Effects {
 			c.CountedChargeAttempts--
 		}
 		c.NextChargeAttemptAt = &now
-	case c.CountedChargeAttempts >= e.Policy.MaxCountedAttempts(c):
+	case rollingbilling.IsTerminalFailure(rollingbilling.AttemptAmountsThrough(m.MaxDebitAmount, a.AttemptNumber)):
+		// the second consecutive failed attempt at the Rs 99 floor: this attempt's amount and every earlier one of the
+		// round follow rollingbilling.AttemptAmount, so the round's failed amounts are exactly attempts 1..n of the ladder
 		e.failAllAttempts(m, c)
+		c.EndAt = &now
 	default:
-		next := e.Policy.NextRetryAt(c.StartAt, c.CountedChargeAttempts)
+		next := rollingbilling.NextRetryAfter(c.StartAt, c.CountedChargeAttempts, now)
 		c.NextChargeAttemptAt = &next
 	}
 	c.LastChargeAttemptAt = &now
@@ -247,7 +239,7 @@ func (e *Engine) OnChargeFailed(s State, f Failure) Effects {
 
 // ==================== Mandate lifecycle ====================
 
-// failAllAttempts ends a billing cycle that used all its counted attempts: the cycle fails and the mandate expires.
+// failAllAttempts ends a billing round that failed twice in a row at the Rs 99 floor: the cycle fails and the mandate expires.
 // The gateway's mandate is still live, so it is flagged for cancellation at the gateway (see markGatewayCancelPending).
 func (e *Engine) failAllAttempts(m *models.AutopayMandate, c *models.AutopayBillingCycle) {
 	c.Status = models.BillingCycleStatusFailedAllAttempts
@@ -277,10 +269,7 @@ func (e *Engine) cancelMandate(m *models.AutopayMandate, latest *models.AutopayB
 	wasLive := m.Status == models.MandateStatusActive || m.Status == models.MandateStatusPaused
 	m.Status = models.MandateStatusCancelled
 	m.NextChargeDueAt = nil
-	if latest != nil && latest.Status == models.BillingCycleStatusAwaitingPayment {
-		latest.Status = models.BillingCycleStatusCancelled
-		latest.NextChargeAttemptAt = nil
-	}
+	e.closeOpenCycle(latest, models.BillingCycleStatusCancelled)
 	return wasLive
 }
 
@@ -290,9 +279,20 @@ func (e *Engine) expireMandate(m *models.AutopayMandate, latest *models.AutopayB
 	}
 	m.Status = models.MandateStatusExpired
 	m.NextChargeDueAt = nil
-	if latest != nil && latest.Status == models.BillingCycleStatusAwaitingPayment {
-		latest.Status = models.BillingCycleStatusCancelled
-		latest.NextChargeAttemptAt = nil
+	e.closeOpenCycle(latest, models.BillingCycleStatusCancelled)
+}
+
+// closeOpenCycle ends a round that is still open: it takes the status, loses its retry time and gets its end (a round's
+// end_at is NULL while it is open and set when it closes, whichever way).
+func (e *Engine) closeOpenCycle(c *models.AutopayBillingCycle, status models.BillingCycleStatus) {
+	if c == nil || c.Status != models.BillingCycleStatusAwaitingPayment {
+		return
+	}
+	c.Status = status
+	c.NextChargeAttemptAt = nil
+	if c.EndAt == nil { // a round has none while it is open; cycle 0 already has its trial end
+		now := e.Now()
+		c.EndAt = &now
 	}
 }
 
@@ -354,6 +354,10 @@ func (e *Engine) OnMandateAuthorizationSucceeded(s State, gatewayMandateID, gate
 	m.Status = models.MandateStatusActive
 	m.LastSuccessfulChargeAt = &now
 	m.NextChargeDueAt = m.StartAt
+	if c.EndAt != nil { // the trial: cycle 0 runs until cycle 1 starts
+		trialEnd := c.EndAt.UTC()
+		m.AccessValidUntil = &trialEnd
+	}
 	if gatewayMandateID != "" {
 		m.GatewayMandateID = &gatewayMandateID
 	}
@@ -381,6 +385,14 @@ func (e *Engine) OnOneTimePaymentSucceeded(s State) Effects {
 		m.Status = models.MandateStatusActive
 	}
 	m.LastSuccessfulChargeAt = &now
+	// the purchase keeps the duration fixed at creation (the cycle's end_at, equal to the mandate's)
+	if end := c.EndAt; end != nil {
+		until := end.UTC()
+		m.AccessValidUntil = &until
+	} else if m.EndAt != nil {
+		until := m.EndAt.UTC()
+		m.AccessValidUntil = &until
+	}
 	return fx
 }
 

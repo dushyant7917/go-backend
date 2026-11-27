@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"go-backend/internal/common/rollingbilling"
 	"net/http"
 	"os"
 	"strings"
@@ -373,8 +374,19 @@ func TestRecurringLifecycleEndToEnd(t *testing.T) {
 		t.Fatalf("attempt=%s cycle=%s", got.Status, cycle.Status)
 	}
 	after := h.mandate(id)
-	if want := m.NextChargeDueAt.AddDate(0, 0, DaysPerMonth); !after.NextChargeDueAt.Equal(want) || after.LastSuccessfulChargeAt == nil {
-		t.Fatalf("next charge %v, want %v", after.NextChargeDueAt, want)
+	if after.LastSuccessfulChargeAt == nil {
+		t.Fatal("last_successful_charge_at must be set")
+	}
+	// the next round starts 7 days after the success, whatever the billing frequency
+	if want := after.LastSuccessfulChargeAt.AddDate(0, 0, 7); !after.NextChargeDueAt.Equal(want) || cycle.EndAt == nil || !cycle.EndAt.Equal(want) {
+		t.Fatalf("next charge %v (cycle end %v), want %v", after.NextChargeDueAt, cycle.EndAt, want)
+	}
+	// the success bought a full plan of access on top of the trial (the debit was exactly max_debit_amount)
+	if want := after.LastSuccessfulChargeAt.AddDate(0, 0, 28); after.AccessValidUntil == nil || !after.AccessValidUntil.Equal(want) || cycle.AccessDays != 28 {
+		t.Fatalf("access until %v (cycle days %d), want %v (28 days)", after.AccessValidUntil, cycle.AccessDays, want)
+	}
+	if active, err := h.repo.IsSubscriptionActive(h.user.ID, h.cfg.AppName, h.now()); err != nil || !active {
+		t.Fatalf("a paying customer must have access: %v %v", active, err)
 	}
 
 	// a duplicate delivery of the same event is acknowledged and changes nothing
@@ -491,8 +503,10 @@ func TestPermanentRejectionCountsAndSchedulesTheReducedRetry(t *testing.T) {
 	if failed.Status != models.ChargeAttemptStatusDebitFailed || !failed.CountsTowardAttemptLimit || h.gw.count("submitDebit") != 1 {
 		t.Fatalf("a rejection is final and not retried: %+v calls=%d", failed, h.gw.count("submitDebit"))
 	}
-	if want := cycle.StartAt.AddDate(0, 0, 3); cycle.NextChargeAttemptAt == nil || !cycle.NextChargeAttemptAt.Equal(want) {
-		t.Fatalf("next attempt %v, want T+3 days %v", cycle.NextChargeAttemptAt, want)
+	// 3 days after the first attempt's date; this round was noticed a minute after its date, so the debit (and the failure)
+	// came 27h after it and the retry is the later of the grid and 3 days after the failure (rollingbilling.NextRetryAfter)
+	if want := rollingbilling.NextRetryAfter(cycle.StartAt, 1, *cycle.LastChargeAttemptAt); cycle.NextChargeAttemptAt == nil || !cycle.NextChargeAttemptAt.Equal(want) || cycle.NextChargeAttemptAt.Before(cycle.StartAt.AddDate(0, 0, 3)) {
+		t.Fatalf("next attempt %v, want %v (never before T+3 days)", cycle.NextChargeAttemptAt, want)
 	}
 
 	h.advanceTo(*cycle.NextChargeAttemptAt)
@@ -508,9 +522,9 @@ func TestPermanentRejectionCountsAndSchedulesTheReducedRetry(t *testing.T) {
 	}
 }
 
-// A weekly plan (7-day cycle) may retry only up to 3 days before its end, so it gets 2 attempts, not 9: the second
-// rejection ends the cycle, expires the mandate and flags it for cancellation at the gateway.
-func TestWeeklyPlanRunsOutOfAttemptsAfterTwo(t *testing.T) {
+// A weekly plan follows the same ladder as every other plan: 299, 199, 99, then Rs 99 once more, 3 days apart. The first
+// failed Rs 99 attempt does not end the mandate; the second one expires it and flags it for cancellation at the gateway.
+func TestWeeklyPlanGetsTheSameLadderAsEveryOtherPlan(t *testing.T) {
 	h := newHarness(t)
 	h.frequency = "weekly"
 	h.gw.submitDebit = func(gateway.DebitRequest) (*gateway.DebitSubmission, error) {
@@ -520,32 +534,37 @@ func TestWeeklyPlanRunsOutOfAttemptsAfterTwo(t *testing.T) {
 	first := h.firstCycleNotified(id)
 	h.readyToDebit(first)
 	h.debitRun()
-	cycle := h.cycleOf(h.latestAttempt(id))
-	if cycle.Status != models.BillingCycleStatusAwaitingPayment || cycle.NextChargeAttemptAt == nil {
-		t.Fatalf("after the first rejection the cycle must still retry: %s next=%v", cycle.Status, cycle.NextChargeAttemptAt)
-	}
-	if want := cycle.StartAt.AddDate(0, 0, 3); !cycle.NextChargeAttemptAt.Equal(want) {
-		t.Fatalf("the one retry is at T+3, got %v want %v", cycle.NextChargeAttemptAt, want)
-	}
 
-	h.advanceTo(*cycle.NextChargeAttemptAt)
-	if err := h.svc.NotifyRetryAttempts(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	retry := h.latestAttempt(id)
-	if retry.AttemptNumber != 2 {
-		t.Fatalf("retry attempt number = %d", retry.AttemptNumber)
-	}
-	h.readyToDebit(retry)
-	h.debitRun()
-
-	m := h.mandate(id)
-	cycle = h.cycleOf(h.latestAttempt(id))
-	if cycle.Status != models.BillingCycleStatusFailedAllAttempts || cycle.NextChargeAttemptAt != nil {
-		t.Fatalf("the second rejection must end the cycle, got %s next=%v", cycle.Status, cycle.NextChargeAttemptAt)
-	}
-	if m.Status != models.MandateStatusExpired || !gatewayCancelPending(m) {
-		t.Fatalf("mandate must expire and be flagged for gateway cancellation, got %s metadata=%v", m.Status, m.Metadata)
+	wantAmounts := []int64{29900, 19900, 9900, 9900}
+	for n := 1; n <= len(wantAmounts); n++ {
+		a := h.latestAttempt(id)
+		cycle := h.cycleOf(a)
+		if a.AttemptNumber != n || a.Amount != wantAmounts[n-1] || a.Status != models.ChargeAttemptStatusDebitFailed {
+			t.Fatalf("attempt %d: number=%d amount=%d status=%s, want amount %d failed", n, a.AttemptNumber, a.Amount, a.Status, wantAmounts[n-1])
+		}
+		m := h.mandate(id)
+		if n < len(wantAmounts) {
+			if cycle.Status != models.BillingCycleStatusAwaitingPayment || m.Status != models.MandateStatusActive {
+				t.Fatalf("after failed attempt %d the round must go on: cycle=%s mandate=%s", n, cycle.Status, m.Status)
+			}
+			want := rollingbilling.NextRetryAfter(cycle.StartAt, n, *cycle.LastChargeAttemptAt)
+			if cycle.NextChargeAttemptAt == nil || !cycle.NextChargeAttemptAt.Equal(want) || cycle.NextChargeAttemptAt.Before(cycle.StartAt.AddDate(0, 0, 3*n)) {
+				t.Fatalf("after attempt %d the next one is %v, want %v (never before T+%d days)", n, cycle.NextChargeAttemptAt, want, 3*n)
+			}
+			h.advanceTo(*cycle.NextChargeAttemptAt)
+			if err := h.svc.NotifyRetryAttempts(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			h.readyToDebit(h.latestAttempt(id))
+			h.debitRun()
+			continue
+		}
+		if cycle.Status != models.BillingCycleStatusFailedAllAttempts || cycle.NextChargeAttemptAt != nil || cycle.EndAt == nil {
+			t.Fatalf("the second failed Rs 99 must end the round, got %s next=%v end=%v", cycle.Status, cycle.NextChargeAttemptAt, cycle.EndAt)
+		}
+		if m.Status != models.MandateStatusExpired || !m.GatewayCancelPending() {
+			t.Fatalf("mandate must expire and be flagged for gateway cancellation, got %s metadata=%v", m.Status, m.Metadata)
+		}
 	}
 	// nothing is selected for another retry afterwards
 	before := h.gw.count("submitDebit")
@@ -556,6 +575,58 @@ func TestWeeklyPlanRunsOutOfAttemptsAfterTwo(t *testing.T) {
 	h.debitRun()
 	if h.gw.count("submitDebit") != before {
 		t.Fatal("an expired mandate must never be debited again")
+	}
+}
+
+// A success in the middle of the ladder ends the round: the next one starts 7 days later and begins at the full amount
+// again, with access proportional to what was actually debited.
+func TestRetrySuccessEndsTheRoundAndTheNextRoundStartsAtTheFullAmount(t *testing.T) {
+	h := newHarness(t)
+	id := h.activeMandate()
+	first := h.firstCycleNotified(id)
+	h.readyToDebit(first)
+	h.gw.submitDebit = func(gateway.DebitRequest) (*gateway.DebitSubmission, error) {
+		return nil, gateway.NewError(gateway.ErrorKindRejectedPermanently, "INSUFFICIENT_FUNDS", "insufficient funds", nil)
+	}
+	h.debitRun()
+	cycle := h.cycleOf(h.latestAttempt(id))
+	h.advanceTo(*cycle.NextChargeAttemptAt)
+	if err := h.svc.NotifyRetryAttempts(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	retry := h.latestAttempt(id)
+	if retry.Amount != 19900 {
+		t.Fatalf("retry amount %d, want 19900", retry.Amount)
+	}
+	h.readyToDebit(retry)
+	h.gw.submitDebit = nil
+	if err := h.webhook("charged-retry", gateway.Event{Type: gateway.EventAutopayChargeSucceeded, MerchantPaymentID: retry.MerchantPaymentID, GatewayPaymentID: "pay_retry"}); err != nil {
+		t.Fatal(err)
+	}
+	m := h.mandate(id)
+	paid := h.cycleOf(h.latestAttempt(id))
+	if paid.Status != models.BillingCycleStatusPaid || paid.Amount != 19900 {
+		t.Fatalf("cycle=%s amount=%d", paid.Status, paid.Amount)
+	}
+	// 28 x 199 / 299 = 18.6 -> 18 days
+	if paid.AccessDays != 18 {
+		t.Fatalf("access days = %d, want 18", paid.AccessDays)
+	}
+	if want := m.LastSuccessfulChargeAt.AddDate(0, 0, 7); !m.NextChargeDueAt.Equal(want) {
+		t.Fatalf("next round %v, want a success + 7 days = %v", m.NextChargeDueAt, want)
+	}
+
+	// 7 days later the next round starts again from the full amount
+	h.advanceTo(m.NextChargeDueAt.Add(time.Minute))
+	if err := h.svc.NotifyNewCycles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	next := h.latestAttempt(id)
+	if next.AttemptNumber != 1 || next.Amount != 29900 || next.BillingCycleID == paid.ID {
+		t.Fatalf("the next round must start at the full amount: number=%d amount=%d", next.AttemptNumber, next.Amount)
+	}
+	if c := h.cycleOf(next); c.EndAt != nil || c.CycleNumber != paid.CycleNumber+1 {
+		t.Fatalf("a new round is open (no end yet) and numbered after the previous one: end=%v number=%d", c.EndAt, c.CycleNumber)
 	}
 }
 
@@ -977,22 +1048,34 @@ func TestCancellingAnAlreadyCancelledMandateStillCancelsLocally(t *testing.T) {
 	}
 }
 
-// retireByFailingEveryAttempt makes the mandate's current cycle fail its last counted attempt, so the core expires the
-// mandate itself while the gateway's mandate is still live.
+// retireByFailingEveryAttempt walks the mandate down the whole ladder with rejected debits (299, 199, 99, 99), so the
+// core expires the mandate itself while the gateway's mandate is still live.
 func (h *harness) retireByFailingEveryAttempt(id uuid.UUID) {
 	h.t.Helper()
-	a := h.firstCycleNotified(id)
-	h.readyToDebit(a)
-	if err := h.db.Model(&models.AutopayBillingCycle{}).Where("id = ?", a.BillingCycleID).Update("counted_charge_attempts", 9).Error; err != nil {
-		h.t.Fatal(err)
-	}
 	h.gw.submitDebit = func(gateway.DebitRequest) (*gateway.DebitSubmission, error) {
 		return nil, gateway.NewError(gateway.ErrorKindRejectedPermanently, "INSUFFICIENT_FUNDS", "insufficient funds", nil)
 	}
-	h.debitRun()
-	if m := h.mandate(id); m.Status != models.MandateStatusExpired || !gatewayCancelPending(m) {
-		h.t.Fatalf("after the last failed attempt the mandate must be expired and flagged: status=%s metadata=%v", m.Status, m.Metadata)
+	a := h.firstCycleNotified(id)
+	for i := 0; i < 8; i++ {
+		h.readyToDebit(a)
+		h.debitRun()
+		if m := h.mandate(id); m.Status == models.MandateStatusExpired {
+			if !m.GatewayCancelPending() {
+				h.t.Fatalf("an expired-by-us mandate must be flagged: metadata=%v", m.Metadata)
+			}
+			return
+		}
+		cycle := h.cycleOf(h.latestAttempt(id))
+		if cycle.NextChargeAttemptAt == nil {
+			h.t.Fatalf("the round must go on until the mandate expires, cycle=%s", cycle.Status)
+		}
+		h.advanceTo(*cycle.NextChargeAttemptAt)
+		if err := h.svc.NotifyRetryAttempts(context.Background()); err != nil {
+			h.t.Fatal(err)
+		}
+		a = h.latestAttempt(id)
 	}
+	h.t.Fatal("the mandate was not expired by failing the whole ladder")
 }
 
 func TestMandateExpiredByAllFailedAttemptsIsCancelledAtTheGatewayBySync(t *testing.T) {
@@ -1009,7 +1092,7 @@ func TestMandateExpiredByAllFailedAttemptsIsCancelledAtTheGatewayBySync(t *testi
 	if h.gw.count("cancel") != 1 {
 		t.Fatalf("the sync run must cancel the retired mandate at the gateway once, got %d calls", h.gw.count("cancel"))
 	}
-	if m := h.mandate(id); gatewayCancelPending(m) || m.Status != models.MandateStatusExpired {
+	if m := h.mandate(id); m.GatewayCancelPending() || m.Status != models.MandateStatusExpired {
 		t.Fatalf("flag must be cleared and the status stay expired: status=%s metadata=%v", m.Status, m.Metadata)
 	}
 	// done: the next run makes no call
@@ -1042,7 +1125,7 @@ func TestGatewayCancelOutcomeOfARetiredMandateDecidesWhetherTheNextSyncRetries(t
 			if err := h.svc.SyncFromGateway(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if got := gatewayCancelPending(h.mandate(id)); got != tc.wantPending {
+			if got := h.mandate(id).GatewayCancelPending(); got != tc.wantPending {
 				t.Fatalf("flag kept = %v, want %v", got, tc.wantPending)
 			}
 			if !tc.wantPending {
@@ -1053,7 +1136,7 @@ func TestGatewayCancelOutcomeOfARetiredMandateDecidesWhetherTheNextSyncRetries(t
 			if err := h.svc.SyncFromGateway(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if gatewayCancelPending(h.mandate(id)) {
+			if h.mandate(id).GatewayCancelPending() {
 				t.Fatal("the retry succeeded: the flag must be cleared")
 			}
 		})
@@ -1079,7 +1162,7 @@ func TestAuthorizationCompletedAfterWeClosedTheMandateIsCancelledAtTheGateway(t 
 		t.Fatal(err)
 	}
 	m := h.mandate(res.AutopayMandateID)
-	if m.Status != models.MandateStatusExpired || !gatewayCancelPending(m) || m.GatewayMandateID == nil {
+	if m.Status != models.MandateStatusExpired || !m.GatewayCancelPending() || m.GatewayMandateID == nil {
 		t.Fatalf("late authorization must flag the closed mandate: status=%s metadata=%v", m.Status, m.Metadata)
 	}
 	if err := h.svc.SyncFromGateway(context.Background()); err != nil {

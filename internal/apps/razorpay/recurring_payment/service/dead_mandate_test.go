@@ -31,12 +31,12 @@ func (f *fakeRepo) UpdateBillingCycle(_ *gorm.DB, bc *models.BillingCycle) error
 	f.cycles = append(f.cycles, bc)
 	return nil
 }
+func (*fakeRepo) FindPaymentAttemptsByBillingCycle(uuid.UUID) ([]models.PaymentAttempt, error) {
+	return nil, nil // no earlier failed attempts: only the one failing now counts
+}
 func (f *fakeRepo) UpdateRecurringPayment(_ *gorm.DB, rp *models.RecurringPayment) error {
 	f.rps = append(f.rps, rp)
 	return nil
-}
-func (*fakeRepo) FindLatestPaidBillingCycleByRecurringPayment(uuid.UUID) (*models.BillingCycle, error) {
-	return nil, gorm.ErrRecordNotFound
 }
 
 // noPostHog reports "no config", so the analytics goroutines started by the handlers return at once.
@@ -57,8 +57,7 @@ func deadMandateFixture() (*models.PaymentAttempt, *models.BillingCycle, *models
 	return &models.PaymentAttempt{ID: uuid.New(), Status: models.PaymentAttemptStatusCreated, Amount: 29900}, bc, rp
 }
 
-// A charge rejected because the mandate is gone must end the pending cycle too, or the cycle keeps counting as an
-// active period (IsSubscriptionActive counts pending cycles) for its whole duration.
+// A charge rejected because the mandate is gone must end the pending cycle (the open round) too, or it stays open for ever.
 func TestChargeErrorOnADeadMandateEndsThePendingCycle(t *testing.T) {
 	cases := []struct {
 		code      string

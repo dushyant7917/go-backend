@@ -146,6 +146,18 @@ func (e *APIError) IsRetryable() bool {
 	return e.HTTPStatus == 429 || e.HTTPStatus >= 500 || strings.EqualFold(e.Code, "SERVER_ERROR") || strings.EqualFold(e.Code, "GATEWAY_ERROR")
 }
 
+// IsInvalidMandateState reports Razorpay's answer to a cancel of a token that is not in a cancellable state (already
+// cancelled, rejected, expired): the mandate is dead either way, so a caller treats the cancel as done.
+func (e *APIError) IsInvalidMandateState() bool {
+	return strings.EqualFold(e.Reason, "invalid_mandate_state") || strings.EqualFold(e.Code, "invalid_mandate_state")
+}
+
+// IsConcurrentRequest reports Razorpay's "another request on this token is in progress" answer: wait about a minute and
+// retry.
+func (e *APIError) IsConcurrentRequest() bool {
+	return strings.EqualFold(e.Reason, "concurrent_request_in_progress") || strings.EqualFold(e.Code, "concurrent_request_in_progress")
+}
+
 // AsAPIError extracts an *APIError from err's chain.
 func AsAPIError(err error) (*APIError, bool) {
 	var apiErr *APIError

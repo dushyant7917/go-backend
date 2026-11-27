@@ -26,7 +26,8 @@ import (
 	"go-backend/internal/common/billingwindow"
 	"go-backend/internal/common/parallel"
 	"go-backend/internal/common/paymentanalytics"
-	"go-backend/internal/common/tenureladder"
+	"go-backend/internal/common/rollingbilling"
+	pkgrazorpay "go-backend/pkg/razorpay"
 
 	"go-backend/pkg/analytics"
 	"go-backend/pkg/notification"
@@ -61,6 +62,10 @@ type RecurringPaymentService interface {
 	RetryFailedBillingCycles() error // Cron B: Retry failed billing cycles
 	ChargePendingPayments() error    // Cron C: Charge pending payment attempts via Razorpay SDK
 	ReconcilePayments() error        // Cron D: Sync state from Razorpay for missed webhooks
+
+	// Steps of every reconcile_payments run (12:55 and 5:20 AM IST; see sweeper.go)
+	HealStaleSchedules() error  // put payments the notice crons can never pick up back on schedule
+	CancelRetiredTokens() error // cancel, at Razorpay, the tokens of payments we expired ourselves
 }
 
 // recurringPaymentService implements RecurringPaymentService interface
@@ -79,6 +84,8 @@ type recurringPaymentService struct {
 	paymentLimiter *rate.Limiter
 	// events tracks the analytics goroutines (PostHog, Meta) so a cron can wait for them before it exits.
 	events sync.WaitGroup
+	// newTokenClient builds the thin pkg/razorpay client used for token fetch / cancel (the SDK above has no status codes).
+	newTokenClient pkgrazorpay.ClientFactory
 }
 
 // razorpayAPIRateLimit is the assumed per-resource rate limit (90 req/min = 1.5 req/sec).
@@ -103,6 +110,7 @@ func NewRecurringPaymentService(
 		configCache:    make(map[string]*clientModels.RazorpayConfig),
 		orderLimiter:   rate.NewLimiter(razorpayAPIRateLimit, razorpayAPIBurst),
 		paymentLimiter: rate.NewLimiter(razorpayAPIRateLimit, razorpayAPIBurst),
+		newTokenClient: pkgrazorpay.NewFactory(),
 		meta:           &paymentanalytics.MetaPublisher{Events: metaEventService, Configs: metaDatasetRepo, Client: notification.NewMetaDatasetClient(), FindUser: userRepo.FindByID},
 		posthog:        &paymentanalytics.PostHogPublisher{Configs: posthogConfigRepo, Client: analytics.NewPostHogClient(), FindUser: userRepo.FindByID},
 	}
@@ -265,40 +273,109 @@ func callWithRetry(logPrefix string, fn func() (map[string]interface{}, error)) 
 	return nil, lastErr
 }
 
-const (
-	// maxChargeAttempts is the number of charge attempts (including the first) allowed on a
-	// billing cycle before it's marked failed and the recurring payment is expired.
-	maxChargeAttempts = 9
-	// retryIntervalDays is the gap, in days, between consecutive retry attempts (T+3, T+6, T+9...).
-	retryIntervalDays = 3
-)
-
-// scheduleRetry calculates and sets the next retry time for a billing cycle
-// Retry pattern: T+3, T+6, T+9... days from start
-func scheduleRetry(billingCycle *models.BillingCycle) {
-	attemptNum := billingCycle.ChargeAttempts
-	retryDays := attemptNum * retryIntervalDays
-	nextRetry := billingCycle.StartAt.AddDate(0, 0, retryDays)
+// scheduleRetry calculates and sets the next retry time for a billing round (a billing cycle) after an attempt failed at
+// failedAt, countedAttempts being the attempts so far that count. Retry pattern: T+3, T+6, T+9... days from the round's start,
+// but never sooner than about 3 days after this failure (see rollingbilling.NextRetryAfter).
+func scheduleRetry(billingCycle *models.BillingCycle, countedAttempts int, failedAt time.Time) {
+	nextRetry := rollingbilling.NextRetryAfter(billingCycle.StartAt, countedAttempts, failedAt)
 	billingCycle.NextAttemptAt = &nextRetry
 }
 
-// closePendingCycle ends a pending billing cycle that can never be charged because its mandate is gone: it takes the
-// given status and loses its retry time, so it stops counting as an active period (IsSubscriptionActive counts pending
-// cycles). A cycle that is not pending is left alone. Reports whether it changed bc.
+// metadataKeyNotCounted marks a failed attempt that says nothing about the customer (Razorpay or the network failed, not
+// the payment): it does not count toward the end of the mandate and does not move the amount down the ladder.
+const metadataKeyNotCounted = "not_counted"
+
+// roundAttempts returns the attempts of a billing cycle (one round), with current (the attempt being processed right now,
+// not saved yet; nil when none) replacing its stored row or added. A lookup error only loses the stored ones, which can only
+// delay the end of a mandate or hold the amount higher, never bring either forward.
+func (s *recurringPaymentService) roundAttempts(billingCycleID uuid.UUID, current *models.PaymentAttempt) []models.PaymentAttempt {
+	attempts, err := s.repo.FindPaymentAttemptsByBillingCycle(billingCycleID)
+	if err != nil {
+		fmt.Printf("[roundAttempts] cannot load the attempts of billing_cycle %s: %v\n", billingCycleID, err)
+	}
+	out := make([]models.PaymentAttempt, 0, len(attempts)+1)
+	for _, a := range attempts {
+		if current == nil || a.ID != current.ID {
+			out = append(out, a)
+		}
+	}
+	if current != nil {
+		out = append(out, *current)
+	}
+	return out
+}
+
+// attemptCounts says whether an attempt counts toward the ladder and the end of the mandate: all do, except one that failed
+// for a reason that says nothing about the customer (metadataKeyNotCounted).
+func attemptCounts(a models.PaymentAttempt) bool { return a.Metadata[metadataKeyNotCounted] != true }
+
+// countedAttempts is how many of the attempts count (see attemptCounts).
+func countedAttempts(attempts []models.PaymentAttempt) int {
+	n := 0
+	for _, a := range attempts {
+		if attemptCounts(a) {
+			n++
+		}
+	}
+	return n
+}
+
+// failedCountedAmounts returns the amounts of the failed attempts that count.
+func failedCountedAmounts(attempts []models.PaymentAttempt) []int64 {
+	var amounts []int64
+	for _, a := range attempts {
+		if a.Status == models.PaymentAttemptStatusFailed && attemptCounts(a) {
+			amounts = append(amounts, a.Amount)
+		}
+	}
+	return amounts
+}
+
+// roundIsOver reports whether a failed attempt (current, not saved yet; nil to look only at the stored ones) ends the
+// round for good: the second failed attempt at Rs 99 or less (rollingbilling.IsTerminalFailure). It looks at the stored
+// amounts, so a round that began on the old ladder still gets its Rs 99 attempts.
+func (s *recurringPaymentService) roundIsOver(bc *models.BillingCycle, current *models.PaymentAttempt) bool {
+	return rollingbilling.IsTerminalFailure(failedCountedAmounts(s.roundAttempts(bc.ID, current)))
+}
+
+// ladderStep is the step of the amount ladder the round's next attempt is at: 1 + the attempts so far that count. An attempt
+// number is never reused (the table is unique on cycle and attempt number), so it is NOT the step: a retry after a Razorpay
+// outage is a new attempt number at the same step.
+func (s *recurringPaymentService) ladderStep(bc *models.BillingCycle) int {
+	return countedAttempts(s.roundAttempts(bc.ID, nil)) + 1
+}
+
+// closePendingCycle ends a pending billing cycle (an open round) that can never be charged because its mandate is gone: it
+// takes the given status, loses its retry time and gets its end, so no cron treats it as an open round any more. A cycle
+// that is not pending is left alone. Reports whether it changed bc.
 func closePendingCycle(bc *models.BillingCycle, status models.BillingCycleStatus) bool {
 	if bc == nil || bc.Status != models.BillingCycleStatusPending {
 		return false
 	}
 	bc.Status = status
 	bc.NextAttemptAt = nil
+	if bc.EndAt == nil { // a round has none while it is open; cycle 0 already has its trial end
+		now := time.Now().UTC()
+		bc.EndAt = &now
+	}
 	return true
 }
 
-// failCycleAndExpire ends a billing cycle whose charge attempts are used up: the cycle fails and the recurring
-// payment expires.
+// failCycleAndExpire ends a billing round that failed twice in a row at the Rs 99 floor: the cycle fails and the
+// recurring payment expires.
 func failCycleAndExpire(bc *models.BillingCycle, rp *models.RecurringPayment) {
+	now := time.Now().UTC()
 	bc.Status = models.BillingCycleStatusFailed
+	bc.NextAttemptAt = nil
+	bc.EndAt = &now
 	rp.Status = models.RecurringPaymentStatusExpired
+	rp.NextChargeAt = nil
+	// the token is still live at Razorpay: the nightly reconcile run cancels it (see CancelRetiredTokens) so it stops incurring
+	// the gateway's maintenance fee
+	if rp.Metadata == nil {
+		rp.Metadata = utils.Metadata{}
+	}
+	rp.Metadata[rollingbilling.GatewayCancelPendingKey] = true
 }
 
 // recurringPaymentEnded reports whether a recurring payment is in a terminal state a late event must not revive or relabel.
@@ -306,7 +383,7 @@ func recurringPaymentEnded(rp *models.RecurringPayment) bool {
 	return rp.Status == models.RecurringPaymentStatusCancelled || rp.Status == models.RecurringPaymentStatusExpired
 }
 
-// handlePaymentCaptured updates records for a captured payment, schedules next charge, and emits Meta event
+// handlePaymentCaptured updates records for a captured payment, extends the user's access, schedules the next round, and emits Meta event
 func (s *recurringPaymentService) handlePaymentCaptured(
 	paymentAttempt *models.PaymentAttempt,
 	billingCycle *models.BillingCycle,
@@ -330,20 +407,22 @@ func (s *recurringPaymentService) handlePaymentCaptured(
 	}
 	billingCycle.NextAttemptAt = nil // No more attempts needed - cycle is paid
 
-	// Schedule next charge; for yearly plans that succeeded on a retry, shorten tenure
-	var nextCharge time.Time
-	if recurringPayment.Frequency == "yearly" && paymentAttempt.AttemptNumber > 1 {
-		tenureMonths := tenureladder.Months(paymentAttempt.AttemptNumber)
-		nextCharge = billingCycle.StartAt.AddDate(0, tenureMonths, 0)
-		newEndAt := nextCharge.Add(-24 * time.Hour)
-		billingCycle.EndAt = &newEndAt
-	} else {
-		nextCharge = s.calculateNextChargeDate(*recurringPayment)
-	}
-	recurringPayment.NextChargeAt = &nextCharge
-
 	// Sync billing cycle amount to the actual captured amount
 	billingCycle.Amount = paymentAttempt.Amount
+
+	// The customer paid, so the access it buys is granted (even on a mandate that has since ended), and the round ends:
+	// the next one starts rollingbilling.SuccessIntervalDays after the success.
+	days := rollingbilling.AccessDays(recurringPayment.Frequency, paymentAttempt.Amount, recurringPayment.MaxAmount)
+	until := rollingbilling.ExtendAccess(recurringPayment.AccessValidUntil, now, days)
+	recurringPayment.AccessValidUntil = &until
+	billingCycle.AccessDays += days // a cycle that was paid twice carries both grants
+	if recurringPaymentEnded(recurringPayment) {
+		billingCycle.EndAt = &now
+	} else {
+		nextCharge := rollingbilling.NextRoundAt(now)
+		recurringPayment.NextChargeAt = &nextCharge
+		billingCycle.EndAt = &nextCharge
+	}
 
 	// Emit Meta event for Purchase
 	s.async(func() { s.registerPurchaseMetaEvent(recurringPayment, paymentAttempt, billingCycle) })
@@ -394,14 +473,14 @@ func (s *recurringPaymentService) handlePaymentFailed(
 		return
 	}
 
-	// Mark expired if max attempts reached
-	if billingCycle.ChargeAttempts >= maxChargeAttempts {
+	// The second failed attempt at Rs 99 ends the round and the mandate
+	if s.roundIsOver(billingCycle, paymentAttempt) {
 		failCycleAndExpire(billingCycle, recurringPayment)
 		return
 	}
 
 	// Schedule next retry
-	scheduleRetry(billingCycle)
+	scheduleRetry(billingCycle, countedAttempts(s.roundAttempts(billingCycle.ID, paymentAttempt)), time.Now().UTC())
 }
 
 // razorpayErrorInfo contains extracted error information from Razorpay error response
@@ -471,43 +550,6 @@ func isMandateError(errorCode string) bool {
 	return lowerCode == "mandate_cancelled" ||
 		lowerCode == "mandate_expired" ||
 		lowerCode == "mandate_not_active"
-}
-
-const (
-	deductionMonthly int64 = 2500  // ₹25 per retry attempt
-	deductionYearly  int64 = 10000 // ₹100 per retry attempt
-	minChargeAmount  int64 = 9900  // ₹99 floor for monthly/yearly plans
-)
-
-// calculateAttemptAmount calculates the amount to charge based on attempt number and frequency.
-// Monthly: ₹25 deduction per attempt from attempt 2, floor ₹99.
-// Yearly: ₹100 deduction per attempt from attempt 2, floor ₹99.
-// All other frequencies: original logic (₹5/attempt from attempt 4, ₹1 floor).
-func calculateAttemptAmount(maxAmount int64, attemptNumber int, frequency string) int64 {
-	switch frequency {
-	case "monthly", "yearly":
-		if attemptNumber <= 1 {
-			return maxAmount
-		}
-		deduction := deductionMonthly
-		if frequency == "yearly" {
-			deduction = deductionYearly
-		}
-		calculated := maxAmount - int64(attemptNumber-1)*deduction
-		if calculated < minChargeAmount {
-			return minChargeAmount
-		}
-		return calculated
-	default:
-		if attemptNumber <= 3 {
-			return maxAmount
-		}
-		discount := int64((attemptNumber - 3) * 500)
-		if discount >= maxAmount {
-			return 100
-		}
-		return maxAmount - discount
-	}
 }
 
 // saveRecordsInTransaction saves all records in a single transaction
@@ -712,6 +754,11 @@ func validateAuthorizationTerms(startAt time.Time, authorizationAmount, maxAmoun
 	}
 	if authorizationAmount > maxAmount {
 		return fmt.Errorf("authorization_amount (%d) cannot be greater than max_amount (%d)", authorizationAmount, maxAmount)
+	}
+	if maxAmount < rollingbilling.FloorAmount {
+		// the ladder never goes below Rs 99: a smaller maximum would be at the floor from its first attempt and be retired
+		// after two failed debits
+		return fmt.Errorf("max_amount (%d) must be at least %d (Rs %d)", maxAmount, rollingbilling.FloorAmount, rollingbilling.FloorAmount/100)
 	}
 	return nil
 }
@@ -1054,6 +1101,10 @@ func (s *recurringPaymentService) updateAuthorizationPaymentRecords(
 	recurringPayment.Status = models.RecurringPaymentStatusActive
 	recurringPayment.LastChargedAt = &now
 	recurringPayment.NextChargeAt = recurringPayment.StartAt
+	if billingCycle.EndAt != nil { // the trial: cycle 0 runs until the first billing date (less the 24h grace)
+		trialEnd := billingCycle.EndAt.UTC()
+		recurringPayment.AccessValidUntil = &trialEnd
+	}
 	recurringPayment.Metadata["authorized_at"] = now.Format(time.RFC3339)
 	if err := s.repo.UpdateRecurringPayment(tx, recurringPayment); err != nil {
 		s.repo.RollbackTransaction(tx)
@@ -1137,7 +1188,7 @@ func (s *recurringPaymentService) HandleWebhook(payload []byte, signature string
 		return s.handlePaymentWebhook(eventType, payloadData, payload, signature)
 	case "payment_link.paid":
 		return s.handlePaymentLinkPaidWebhook(payloadData, payload, signature)
-	case "token.confirmed", "token.cancelled":
+	case "token.confirmed", "token.cancelled", "token.paused":
 		return s.handleTokenWebhook(eventType, payloadData, payload, signature)
 	default:
 		fmt.Printf("[Webhook] Unknown event type (ignoring): %s\n", eventType)
@@ -1286,6 +1337,8 @@ func (s *recurringPaymentService) handleTokenWebhook(eventType string, payloadDa
 		return s.handleTokenConfirmed(tokenEntity, rawPayload, signature)
 	case "token.cancelled":
 		return s.handleTokenCancelled(tokenID, rawPayload, signature)
+	case "token.paused":
+		return s.handleTokenPaused(tokenID, rawPayload, signature)
 	default:
 		fmt.Printf("[Webhook] Unknown token event type (ignoring): %s\n", eventType)
 		return nil
@@ -1336,6 +1389,11 @@ func (s *recurringPaymentService) handleTokenConfirmed(tokenEntity map[string]in
 		return err
 	}
 
+	// A confirmed token for a payment that is paused is the customer resuming the mandate (the authorization happened long ago)
+	if rp.TokenID != nil && *rp.TokenID == tokenID && rp.Status == models.RecurringPaymentStatusPaused {
+		return s.setPaymentStatus(rp, models.RecurringPaymentStatusActive, "token.confirmed (resumed)")
+	}
+
 	// Idempotency: skip if token already linked to this recurring payment
 	if rp.TokenID != nil && *rp.TokenID == tokenID {
 		fmt.Printf("[Webhook] Token %s already linked to recurring_payment=%s, skipping token.confirmed\n", tokenID, rp.ID)
@@ -1354,6 +1412,44 @@ func (s *recurringPaymentService) handleTokenConfirmed(tokenEntity map[string]in
 	}
 
 	fmt.Printf("[Webhook] Processed token.confirmed: recurring_payment=%s, token_id=%s\n", rp.ID, tokenID)
+	return nil
+}
+
+// handleTokenPaused processes a token.paused webhook event: the customer paused the mandate, so nothing can be debited until
+// they resume it. The payment is only marked paused: its schedule and open round are left as they are (the cron finders and the
+// charge cron skip a payment that is not active), and a later resume (see handleTokenConfirmed) continues where it stopped.
+// Nothing is cancelled at Razorpay.
+func (s *recurringPaymentService) handleTokenPaused(tokenID string, rawPayload []byte, signature string) error {
+	rp, err := s.repo.FindRecurringPaymentByTokenID(tokenID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fmt.Printf("[Webhook] Token %s not found in recurring_payments, ignoring token.paused\n", tokenID)
+			return nil
+		}
+		return fmt.Errorf("failed to find recurring payment by token: %w", err)
+	}
+	if rp.Status != models.RecurringPaymentStatusActive { // idempotent; a cancelled / expired / paused payment stays as it is
+		fmt.Printf("[Webhook] Recurring payment %s is %s, ignoring token.paused\n", rp.ID, rp.Status)
+		return nil
+	}
+	if err := s.verifyWebhookForApp(rp.AppName, rawPayload, signature); err != nil {
+		return err
+	}
+	return s.setPaymentStatus(rp, models.RecurringPaymentStatusPaused, "token.paused")
+}
+
+// setPaymentStatus saves a recurring payment with a new status (a webhook-driven pause or resume).
+func (s *recurringPaymentService) setPaymentStatus(rp *models.RecurringPayment, status models.RecurringPaymentStatus, why string) error {
+	rp.Status = status
+	tx := s.repo.BeginTransaction()
+	if err := s.repo.UpdateRecurringPayment(tx, rp); err != nil {
+		s.repo.RollbackTransaction(tx)
+		return fmt.Errorf("failed to update recurring payment: %w", err)
+	}
+	if err := s.repo.CommitTransaction(tx); err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	fmt.Printf("[Webhook] Processed %s: recurring_payment=%s, status=%s\n", why, rp.ID, status)
 	return nil
 }
 
@@ -1420,12 +1516,6 @@ func (s *recurringPaymentService) handleTokenCancelled(tokenID string, rawPayloa
 	if err := s.repo.UpdateRecurringPayment(tx, rp); err != nil {
 		s.repo.RollbackTransaction(tx)
 		return fmt.Errorf("failed to update recurring payment: %w", err)
-	}
-
-	// EXPERIMENT:cancel-extend-6months (see extendLatestPaidCycleOnCancel)
-	if err := s.extendLatestPaidCycleOnCancel(tx, rp); err != nil {
-		s.repo.RollbackTransaction(tx)
-		return err
 	}
 
 	// Cancel pending billing cycle if it exists
@@ -1683,7 +1773,8 @@ func (s *recurringPaymentService) processPendingBillingCycleRetry(rp models.Recu
 		return fmt.Errorf("latest billing cycle is not pending")
 	}
 
-	if bc.ChargeAttempts >= maxChargeAttempts {
+	// a round that already failed twice at Rs 99 (e.g. one that was in flight before the rolling policy) ends here
+	if s.roundIsOver(bc, nil) {
 		return s.markBillingCycleAsFailed(bc, &rp)
 	}
 
@@ -1711,18 +1802,19 @@ func (s *recurringPaymentService) processPendingBillingCycleRetry(rp models.Recu
 		bc.NextAttemptAt = &debitAt
 	}
 
-	newChargeAttempts := bc.ChargeAttempts + 1
+	newChargeAttempts := bc.ChargeAttempts + 1 // a new, never reused attempt number
+	step := s.ladderStep(bc)                   // the amount's step: attempts that were Razorpay's fault do not move it
 	user, err := s.userRepo.FindByID(rp.UserID)
 	if err != nil {
 		return fmt.Errorf("failed to find user: %w", err)
 	}
-	orderID, err := s.createRetryOrder(razorpayClient, &rp, bc, newChargeAttempts, user)
+	orderID, err := s.createRetryOrder(razorpayClient, &rp, bc, newChargeAttempts, step, user)
 	if err != nil {
 		errorInfo := extractRazorpayError(err)
 		return s.handleOrderCreationError(err, &rp, bc, errorInfo.Code)
 	}
 
-	if err := s.createRetryDBRecords(bc, &rp, orderID, newChargeAttempts); err != nil {
+	if err := s.createRetryDBRecords(bc, &rp, orderID, newChargeAttempts, step); err != nil {
 		return err
 	}
 
@@ -1747,7 +1839,7 @@ func (s *recurringPaymentService) markBillingCycleAsFailed(bc *models.BillingCyc
 	if err := s.repo.CommitTransaction(tx); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
-	return fmt.Errorf("max charge attempts (%d) reached for billing cycle", maxChargeAttempts)
+	return fmt.Errorf("two consecutive failed attempts at Rs %d reached for billing cycle", rollingbilling.FloorAmount/100)
 }
 
 // createRetryOrder creates a Razorpay order for retry
@@ -1756,6 +1848,7 @@ func (s *recurringPaymentService) createRetryOrder(
 	rp *models.RecurringPayment,
 	bc *models.BillingCycle,
 	attemptNumber int,
+	ladderStep int,
 	user *userModels.User,
 ) (string, error) {
 	// Nil check to prevent panic
@@ -1763,7 +1856,7 @@ func (s *recurringPaymentService) createRetryOrder(
 		return "", fmt.Errorf("billing cycle next_attempt_at is nil")
 	}
 
-	amount := calculateAttemptAmount(rp.MaxAmount, attemptNumber, rp.Frequency)
+	amount := rollingbilling.AttemptAmount(rp.MaxAmount, ladderStep)
 	orderData := map[string]interface{}{
 		"amount":          amount,
 		"currency":        "INR",
@@ -1801,7 +1894,7 @@ func (s *recurringPaymentService) createRetryOrder(
 
 // handleOrderCreationError handles errors during order creation
 // bc is the pending cycle being retried (nil when a new cycle was being created): when the token or mandate is dead
-// it is failed together with the recurring payment so it stops counting as an active period.
+// it is failed together with the recurring payment so it is not left as an open round.
 func (s *recurringPaymentService) handleOrderCreationError(
 	err error,
 	rp *models.RecurringPayment,
@@ -1835,6 +1928,7 @@ func (s *recurringPaymentService) createRetryDBRecords(
 	rp *models.RecurringPayment,
 	orderID string,
 	attemptNumber int,
+	ladderStep int,
 ) error {
 	tx := s.repo.BeginTransaction()
 
@@ -1844,7 +1938,7 @@ func (s *recurringPaymentService) createRetryDBRecords(
 		return fmt.Errorf("failed to update billing cycle: %w", err)
 	}
 
-	amount := calculateAttemptAmount(rp.MaxAmount, attemptNumber, rp.Frequency)
+	amount := rollingbilling.AttemptAmount(rp.MaxAmount, ladderStep)
 	paymentAttempt := &models.PaymentAttempt{
 		BillingCycleID:  bc.ID,
 		AttemptNumber:   attemptNumber,
@@ -1880,14 +1974,9 @@ func (s *recurringPaymentService) processNewBillingCycleForPayment(rp models.Rec
 	}
 
 	nextCycleNumber := len(billingCycles)
-	amount := calculateAttemptAmount(rp.MaxAmount, 1, rp.Frequency) // First attempt of new cycle
-	nextChargeAt := s.calculateNextChargeDate(rp)
-	endAt := nextChargeAt.Add(-24 * time.Hour)
+	amount := rollingbilling.AttemptAmount(rp.MaxAmount, 1) // First attempt of a new round
 
 	// Check if the charge date itself is on or after mandate expiry BEFORE creating order.
-	// We gate on rp.NextChargeAt (the actual charge date for this cycle) rather than endAt,
-	// so that shortened yearly cycles — whose access period extends beyond the mandate window
-	// but whose charge date falls within it — are not incorrectly blocked.
 	if rp.EndAt != nil && rp.NextChargeAt != nil && !rp.NextChargeAt.Before(*rp.EndAt) {
 		// Mark as expired - charge date is on or after mandate expiry
 		rp.Status = models.RecurringPaymentStatusExpired
@@ -1913,7 +2002,7 @@ func (s *recurringPaymentService) processNewBillingCycleForPayment(rp models.Rec
 		return s.handleOrderCreationError(err, &rp, nil, errorInfo.Code)
 	}
 
-	if err := s.createNewCycleDBRecords(&rp, orderID, nextCycleNumber, amount, endAt, debitAt); err != nil {
+	if err := s.createNewCycleDBRecords(&rp, orderID, nextCycleNumber, amount, debitAt); err != nil {
 		return err
 	}
 
@@ -1978,7 +2067,6 @@ func (s *recurringPaymentService) createNewCycleDBRecords(
 	orderID string,
 	cycleNumber int,
 	amount int64,
-	endAt time.Time,
 	debitAt time.Time,
 ) error {
 	tx := s.repo.BeginTransaction()
@@ -1992,8 +2080,7 @@ func (s *recurringPaymentService) createNewCycleDBRecords(
 	billingCycle := &models.BillingCycle{
 		RecurringPaymentID: rp.ID,
 		CycleNumber:        cycleNumber,
-		StartAt:            *rp.NextChargeAt,
-		EndAt:              &endAt,
+		StartAt:            *rp.NextChargeAt, // a round has no fixed end: end_at is set when it settles (handlePaymentCaptured)
 		Amount:             amount,
 		Status:             models.BillingCycleStatusPending,
 		ChargeAttempts:     1,
@@ -2046,6 +2133,12 @@ func (s *recurringPaymentService) createRazorpayRecurringPayment(pa models.Payme
 	billingCycle, recurringPayment, user, config, err := s.getChargeRelatedRecords(&pa)
 	if err != nil {
 		return err
+	}
+
+	// a paused mandate cannot be debited (Razorpay would reject it and the payment would be expired): wait for the resume
+	if recurringPayment.Status == models.RecurringPaymentStatusPaused {
+		fmt.Printf("[createRazorpayRecurringPayment] recurring_payment=%s is paused, not charging attempt %s\n", recurringPayment.ID, pa.ID)
+		return nil
 	}
 
 	razorpayClient := s.getRazorpayClient(config)
@@ -2199,8 +2292,7 @@ func (s *recurringPaymentService) handleRecurringPaymentError(
 		s.async(func() { s.sendPostHogRecurringPaymentCancelledEvent(recurringPayment, pa.Amount, user) })
 		recurringPayment.Status = models.RecurringPaymentStatusCancelled
 		recurringPayment.NextChargeAt = nil
-		// the cycle can never be charged now: end it like the token.cancelled webhook does, or it keeps counting as an
-		// active period for the rest of its duration
+		// the round can never be charged now: end it like the token.cancelled webhook does
 		closePendingCycle(billingCycle, models.BillingCycleStatusCancelled)
 		needsRPUpdate = true
 	} else if isTokenOrMandateError {
@@ -2208,12 +2300,26 @@ func (s *recurringPaymentService) handleRecurringPaymentError(
 		closePendingCycle(billingCycle, models.BillingCycleStatusFailed)
 		needsRPUpdate = true
 	} else if billingCycle.CycleNumber > 0 {
-		// Generic error on a billing cycle: schedule retry or mark expired
-		if billingCycle.ChargeAttempts >= maxChargeAttempts {
+		// Generic error on a billing cycle
+		stored := s.roundAttempts(billingCycle.ID, nil)
+		uncounted := len(stored) - countedAttempts(stored)
+		switch {
+		case isRetryableRazorpayError(err) && uncounted < rollingbilling.MaxUncountedAttemptsPerRound:
+			// Razorpay or the network failed (not the customer's payment): the attempt does not count toward ending the
+			// mandate (that would cancel a live token over an outage) and does not move the amount down the ladder (the next
+			// attempt is a new attempt number at the same step, see ladderStep); the next nightly retry run repeats it (the
+			// same rule as autopay's gateway_unavailable)
+			if pa.Metadata == nil {
+				pa.Metadata = utils.Metadata{}
+			}
+			pa.Metadata[metadataKeyNotCounted] = true
+			billingCycle.NextAttemptAt = &now
+		case s.roundIsOver(billingCycle, pa):
+			// the second failed attempt at Rs 99 ends the round and the mandate
 			failCycleAndExpire(billingCycle, recurringPayment)
 			needsRPUpdate = true
-		} else {
-			scheduleRetry(billingCycle)
+		default:
+			scheduleRetry(billingCycle, countedAttempts(s.roundAttempts(billingCycle.ID, pa)), now)
 		}
 	}
 
@@ -2234,14 +2340,6 @@ func (s *recurringPaymentService) handleRecurringPaymentError(
 		if updateErr := s.repo.UpdateRecurringPayment(tx, recurringPayment); updateErr != nil {
 			s.repo.RollbackTransaction(tx)
 			return fmt.Errorf("failed to update recurring payment: %w", updateErr)
-		}
-	}
-
-	if isMandateCancelled {
-		// EXPERIMENT:cancel-extend-6months (see extendLatestPaidCycleOnCancel)
-		if extendErr := s.extendLatestPaidCycleOnCancel(tx, recurringPayment); extendErr != nil {
-			s.repo.RollbackTransaction(tx)
-			return extendErr
 		}
 	}
 
@@ -2416,33 +2514,6 @@ func (s *recurringPaymentService) verifyWebhookSignature(payload []byte, signatu
 	mac.Write(payload)
 	expectedMAC := hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(signature), []byte(expectedMAC))
-}
-
-// ==================== Date Calculation ====================
-
-// calculateNextChargeDate calculates the next charge date based on frequency
-func (s *recurringPaymentService) calculateNextChargeDate(rp models.RecurringPayment) time.Time {
-	baseTime := time.Now().UTC()
-	if rp.NextChargeAt != nil {
-		baseTime = *rp.NextChargeAt
-	}
-
-	switch rp.Frequency {
-	case "weekly":
-		return baseTime.AddDate(0, 0, 7)
-	case "fortnightly":
-		return baseTime.AddDate(0, 0, 15)
-	case "monthly":
-		return baseTime.AddDate(0, 1, 0)
-	case "quarterly":
-		return baseTime.AddDate(0, 3, 0)
-	case "half_yearly":
-		return baseTime.AddDate(0, 6, 0)
-	case "yearly":
-		return baseTime.AddDate(1, 0, 0)
-	default:
-		return baseTime.AddDate(0, 1, 0)
-	}
 }
 
 // ==================== Meta Dataset Events ====================
@@ -2778,6 +2849,10 @@ func (s *recurringPaymentService) updateOneTimePaymentRecords(
 	recurringPayment.Status = models.RecurringPaymentStatusActive
 	recurringPayment.LastChargedAt = &now
 	recurringPayment.NextChargeAt = nil // prevent cron jobs from processing this record
+	if billingCycle.EndAt != nil {      // the purchase keeps the duration fixed at creation (the cycle's end_at)
+		purchaseEnd := billingCycle.EndAt.UTC()
+		recurringPayment.AccessValidUntil = &purchaseEnd
+	}
 	recurringPayment.Metadata["authorized_at"] = now.Format(time.RFC3339)
 	if err := s.repo.UpdateRecurringPayment(tx, recurringPayment); err != nil {
 		s.repo.RollbackTransaction(tx)

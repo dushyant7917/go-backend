@@ -23,7 +23,7 @@ const (
 
 	// Eligibility windows (in days)
 	newUserWindowDays          = 7 // users created within this window with no active subscription
-	lapsedSubscriberWindowDays = 7 // users whose recurring payment was cancelled/expired within this window
+	lapsedSubscriberWindowDays = 7 // users with a non-active recurring mandate (cancelled, expired, paused, ...) whose access ended within this window and who have none now
 
 	// Notification delivery window: now+1h – 9pm IST (3:30pm UTC)
 	windowEndHourUTC   = 15
