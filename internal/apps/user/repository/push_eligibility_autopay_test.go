@@ -15,7 +15,7 @@ import (
 // Two groups get the push: NEW users who never subscribed, and LAPSED subscribers: users with a recurring mandate that is not
 // active (cancelled, expired, paused, ...; a trial, or a trial plus payments, in either billing stack) whose access ended within
 // the window and who have no access now. Access is
-// access_valid_until (+24h grace, except for an autopay one-time purchase), NOT the mandate status.
+// access_valid_until (+24h grace in the old stack, none in autopay), NOT the mandate status; a user with an ACTIVE recurring mandate is left out (we are still charging them).
 func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 	dsn := os.Getenv("AUTOPAY_FULL_IT_DSN")
 	if dsn == "" {
@@ -69,10 +69,10 @@ func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 		db.Exec(`DELETE FROM payment_gateway_configs WHERE id = ?`, cfg)
 	})
 
-	const recent = "now() - interval '3 days'"        // access ended ~2 days ago (3 days minus the 24h grace): inside the 7-day window
-	const longAgo = "now() - interval '30 days'"      // ended too long ago
-	const future = "now() + interval '20 days'"       // still has access
-	const insideGrace = "now() - interval '12 hours'" // a recurring mandate keeps 24h of grace: still has access
+	const recent = "now() - interval '3 days'"      // access ended 3 days ago: inside the 7-day window
+	const longAgo = "now() - interval '30 days'"    // ended too long ago
+	const future = "now() + interval '20 days'"     // still has access
+	const justEnded = "now() - interval '12 hours'" // ended 12 hours ago: lapsed in autopay (no grace), still inside the old stack's 24h grace
 
 	want, names := map[uuid.UUID]bool{}, map[uuid.UUID]string{}
 	check := func(name string, id uuid.UUID, eligible bool) {
@@ -88,7 +88,7 @@ func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 	// ---- lapsed subscribers: access ended recently and none now
 	autopayCancelled := newUser(true)
 	autopay(autopayCancelled, "recurring", "cancelled", recent)
-	check("autopay: cancelled mandate, access ended 2 days ago", autopayCancelled, true)
+	check("autopay: cancelled mandate, access ended 3 days ago", autopayCancelled, true)
 
 	autopayTrialOnly := newUser(true)
 	autopay(autopayTrialOnly, "recurring", "expired", recent) // never paid a billing charge: the access was the trial
@@ -96,7 +96,7 @@ func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 
 	razorpayLapsed := newUser(true)
 	razorpay(razorpayLapsed, "expired", recent)
-	check("old stack: access ended 2 days ago", razorpayLapsed, true)
+	check("old stack: access ended 3 days ago", razorpayLapsed, true)
 
 	pausedLapsed := newUser(true)
 	autopay(pausedLapsed, "recurring", "paused", recent)
@@ -139,9 +139,13 @@ func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 	autopay(endedLongAgo, "recurring", "expired", longAgo)
 	check("access ended 30 days ago", endedLongAgo, false)
 
-	insideGraceUser := newUser(true)
-	autopay(insideGraceUser, "recurring", "cancelled", insideGrace)
-	check("recurring: access ended 12h ago but the 24h grace still applies", insideGraceUser, false)
+	justEndedUser := newUser(true)
+	autopay(justEndedUser, "recurring", "cancelled", justEnded)
+	check("autopay: access ended 12h ago (no grace)", justEndedUser, true)
+
+	oldInsideGrace := newUser(true)
+	razorpay(oldInsideGrace, "cancelled", justEnded)
+	check("old stack: access ended 12h ago but its 24h grace still applies", oldInsideGrace, false)
 
 	activeMandateLapsedAccess := newUser(true)
 	autopay(activeMandateLapsedAccess, "recurring", "active", recent) // we are still charging (retry ladder)

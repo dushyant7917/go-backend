@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go-backend/internal/apps/autopay/models"
+	"go-backend/internal/common/rollingbilling"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -282,9 +283,9 @@ func (r *repository) FindMandatesPendingGatewayCancel(configID uuid.UUID) ([]mod
 
 // IsSubscriptionActive reports whether the user has access to the app: one query on the mandates, for recurring
 // mandates and one-time payments alike. access_valid_until is set when the authorization / one-time payment succeeds and
-// extended by every successful debit (see Engine.grantAccess); a NULL value means no access. Only recurring mandates get
-// models.RecurringCycleGrace past it (a late notice cron must not cut a paying subscriber off at once); one-time
-// payments end exactly at access_valid_until.
+// extended by every successful debit (see Engine.grantAccess); a NULL value means no access. Access lasts until then, no
+// longer, except that an ACTIVE recurring mandate (one we are still charging, possibly in a retry round) keeps it for up to
+// rollingbilling.ActiveMandateAccessWindow past that date. A one-time purchase stays "active" for ever, so it never gets that window.
 func (r *repository) IsSubscriptionActive(userID uuid.UUID, appName string, now time.Time) (bool, error) {
 	var count int64
 	err := r.db.Raw(`
@@ -292,8 +293,8 @@ func (r *repository) IsSubscriptionActive(userID uuid.UUID, appName string, now 
 		  FROM autopay_mandates m
 		 WHERE m.user_id = ? AND m.app_name = ? AND m.deleted_at IS NULL
 		   AND m.access_valid_until IS NOT NULL
-		   AND (m.access_valid_until > ? OR (m.payment_type = ? AND m.access_valid_until > ?))`,
-		userID, appName, now, models.PaymentTypeRecurring, now.Add(-models.RecurringCycleGrace),
+		   AND (m.access_valid_until > ? OR (m.payment_type = ? AND m.status = ? AND m.access_valid_until > ?))`,
+		userID, appName, now, models.PaymentTypeRecurring, models.MandateStatusActive, now.Add(-rollingbilling.ActiveMandateAccessWindow),
 	).Scan(&count).Error
 	return count > 0, err
 }

@@ -247,8 +247,10 @@ func (r *recurringPaymentRepository) HasCompletedAuthorizationPayment(userID uui
 
 // IsSubscriptionActive returns true if the user has access to the app: one query on the recurring payments, for
 // recurring mandates and one-time payments alike. access_valid_until is set when the authorization / one-time payment
-// succeeds and extended by every successful charge (see handlePaymentCaptured); NULL means no access. A 24h grace is
-// applied past it, to cover the gap between rounds and a next round that has not been created yet. Checks across all
+// succeeds and extended by every successful charge (see handlePaymentCaptured); NULL means no access. Access lasts until
+// then plus rollingbilling.OldStackAccessGrace (cycle 0 ends that long before the first billing date), and an ACTIVE recurring mandate (a
+// token: one we are still charging, possibly in a retry round) keeps it for up to rollingbilling.ActiveMandateAccessWindow
+// past that date. A one-time purchase (no token) stays "active" for ever, so it never gets that window. Checks across all
 // recurring payments for the user to handle the double-authorization edge case.
 func (r *recurringPaymentRepository) IsSubscriptionActive(userID uuid.UUID, appName string, now time.Time) (bool, error) {
 	var count int64
@@ -259,8 +261,8 @@ func (r *recurringPaymentRepository) IsSubscriptionActive(userID uuid.UUID, appN
 		  AND rp.app_name = ?
 		  AND rp.deleted_at IS NULL
 		  AND rp.access_valid_until IS NOT NULL
-		  AND rp.access_valid_until > ?
-	`, userID, appName, now.Add(-24*time.Hour)).Scan(&count).Error
+		  AND (rp.access_valid_until > ? OR (rp.token_id IS NOT NULL AND rp.status = ? AND rp.access_valid_until > ?))
+	`, userID, appName, now.Add(-rollingbilling.OldStackAccessGrace), models.RecurringPaymentStatusActive, now.Add(-rollingbilling.ActiveMandateAccessWindow)).Scan(&count).Error
 	if err != nil {
 		return false, err
 	}

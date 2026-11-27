@@ -894,7 +894,7 @@ func (s *recurringPaymentService) createAuthorizationDBRecords(
 
 	// Create BillingCycle (cycle 0 for authorization)
 	now := time.Now().UTC()
-	bcEndAt := req.StartAt.Add(-24 * time.Hour)
+	bcEndAt := req.StartAt.Add(-rollingbilling.OldStackAccessGrace) // the status check keeps access this long past the end
 	billingCycle := &models.BillingCycle{
 		RecurringPaymentID: recurringPayment.ID,
 		CycleNumber:        0,
@@ -1101,7 +1101,7 @@ func (s *recurringPaymentService) updateAuthorizationPaymentRecords(
 	recurringPayment.Status = models.RecurringPaymentStatusActive
 	recurringPayment.LastChargedAt = &now
 	recurringPayment.NextChargeAt = recurringPayment.StartAt
-	if billingCycle.EndAt != nil { // the trial: cycle 0 runs until the first billing date (less the 24h grace)
+	if billingCycle.EndAt != nil { // the trial: cycle 0 runs until the first billing date less rollingbilling.OldStackAccessGrace, which the status check adds back
 		trialEnd := billingCycle.EndAt.UTC()
 		recurringPayment.AccessValidUntil = &trialEnd
 	}

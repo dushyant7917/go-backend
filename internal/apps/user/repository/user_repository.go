@@ -1,9 +1,11 @@
 package repository
 
 import (
+	"fmt"
 	"time"
 
 	"go-backend/internal/apps/user/models"
+	"go-backend/internal/common/rollingbilling"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -156,19 +158,20 @@ func (r *userRepository) FindByApp(appName string) ([]models.User, error) {
 //   - lapsed subscribers: have a recurring mandate (old Razorpay stack or autopay) that is NOT active (cancelled, expired,
 //     paused, ...; a one-time purchase is not a mandate) whose ACCESS ended within the last lapsedSubscriberDays days, and
 //     have no access now. That covers a trial that was never paid and a trial plus payments. Access is what the subscription-status check uses:
-//     access_valid_until (+24h grace, except for an autopay one-time purchase), not the mandate's status, because a mandate
-//     can be cancelled or retired while the access it paid for runs on: such a user is not pushed until the access ends. A
-//     user with an active recurring mandate is left out too (we are still charging them), and any access they still hold
-//     through a one-time purchase counts as access.
+//     access_valid_until (+24h in the old stack), not the mandate's status, because a mandate can be cancelled or retired while the access it paid
+//     for runs on: such a user is not pushed until the access ends. A user with an active recurring mandate is left out too
+//     (we are still charging them, and the status check gives them access), and any access they still hold through a
+//     one-time purchase counts as access.
 func (r *userRepository) FindUsersEligibleForPushNotification(appName string, newUserDays, lapsedSubscriberDays int) ([]models.User, error) {
 	var users []models.User
 	now := time.Now().UTC()
 	newUserSince := now.AddDate(0, 0, -newUserDays)
 	lapsedSince := now.AddDate(0, 0, -lapsedSubscriberDays)
 
-	// the end of access, as the subscription-status query computes it (see IsSubscriptionActive in both stacks)
-	const oldEnd = `(recurring_payments.access_valid_until + interval '24 hours')`
-	const autopayEnd = `(autopay_mandates.access_valid_until + CASE WHEN autopay_mandates.payment_type = 'recurring' THEN interval '24 hours' ELSE interval '0' END)`
+	// the end of paid access, as the subscription-status query computes it for a mandate that is not active (see IsSubscriptionActive
+	// in both stacks): the old stack keeps rollingbilling.OldStackAccessGrace past access_valid_until, autopay none
+	oldEnd := fmt.Sprintf(`(recurring_payments.access_valid_until + interval '%d seconds')`, int64(rollingbilling.OldStackAccessGrace.Seconds()))
+	const autopayEnd = `autopay_mandates.access_valid_until`
 
 	err := r.db.Where(
 		"app_name = ? AND metadata ? 'push_notification_token'",

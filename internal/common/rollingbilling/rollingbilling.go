@@ -8,6 +8,8 @@
 //     second consecutive failed attempt at FloorAmount or less (the mandate is then retired).
 //   - Every success extends how long the user can use the app by PlanDays(frequency) x amount charged / max_amount whole
 //     days (at least one), added to whatever access is left (see ExtendAccess).
+//   - A user has access while access_valid_until is in the future, or, for an ACTIVE recurring mandate, for up to
+//     ActiveMandateAccessWindow past it (the retry rounds in between).
 package rollingbilling
 
 import (
@@ -38,6 +40,21 @@ const (
 	// Razorpay stack: a Razorpay / network error on the charge call). After this many the next failure counts like any other, so
 	// an error that is not really transient cannot keep a round retrying every night for ever.
 	MaxUncountedAttemptsPerRound = 5
+
+	// OldStackAccessGrace is the slack the subscription-status check keeps past access_valid_until in the OLD Razorpay stack
+	// (autopay has none). Its cycle 0 (the trial, or the first paid period) deliberately ends this long BEFORE the first billing
+	// date (createAuthorizationDBRecords), so the access it grants, which is that end, would be a day short of what the
+	// customer paid for. The win-back push query uses the same value, so "has access" means the same thing in both places.
+	OldStackAccessGrace = 24 * time.Hour
+
+	// ActiveMandateAccessWindow is how long past access_valid_until a user whose recurring mandate is still ACTIVE keeps access
+	// (the subscription-status check, both stacks). An active mandate is one we are still charging, and between two paid
+	// periods it is in a retry round that lasts at most about 27 days (a yearly Rs 899 mandate: 10 attempts, 3 days apart), plus up
+	// to 2 nights before the first attempt is debited and the day the old stack's cycle 0 ends before its first billing date; the
+	// ladder then retires the mandate. 35 days leaves a margin on top of that. Beyond this window a mandate that is "active"
+	// but no longer charging (a stuck row, a missed webhook) stops giving access. A cancelled, expired or paused mandate, and
+	// a one-time purchase, get no such window.
+	ActiveMandateAccessWindow = 35 * 24 * time.Hour
 
 	// SweeperBatchSize is the most mandates one night's stale-schedule sweeper heals (or tokens it cancels) per run; the rest
 	// wait for the next night, so a bug or an outage can never become a same-night mass debit.

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go-backend/internal/apps/razorpay/recurring_payment/models"
+	"go-backend/internal/common/rollingbilling"
 
 	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
@@ -283,33 +284,61 @@ func TestNewBillingCycleFinderAcceptsAnyClosedLatestCycle(t *testing.T) {
 	}
 }
 
-func TestIsSubscriptionActiveReadsAccessValidUntilForEveryKindOfRow(t *testing.T) {
-	r := newRig(t)
-	end := r.now.Add(10 * 24 * time.Hour)
-	active := func() bool {
-		ok, err := r.repo.IsSubscriptionActive(r.user, r.app, r.now)
-		must(t, err)
-		return ok
+// Access is access_valid_until plus rollingbilling.OldStackAccessGrace (cycle 0 ends a day before the first billing date), and, for a mandate that
+// is still ACTIVE (a token: the retry rounds between two paid periods), up to rollingbilling.ActiveMandateAccessWindow past it.
+// One-time purchases (no token, but status active for ever) get only the grace.
+func TestIsSubscriptionActiveIsAccessValidUntilPlusTheActiveMandateWindow(t *testing.T) {
+	day := 24 * time.Hour
+	cases := []struct {
+		name   string
+		o      rpOpts
+		endsIn time.Duration // access_valid_until relative to now; 0 = NULL
+		want   bool
+	}{
+		{"paid cycle but NULL access_valid_until", rpOpts{token: true, cycle: "paid", cycleNum: 0}, 0, false},
+		{"cancelled, paid days left", rpOpts{token: true, status: "cancelled"}, 10 * day, true},
+		{"cancelled, access ended an hour ago: inside the grace", rpOpts{token: true, status: "cancelled"}, -time.Hour, true},
+		{"cancelled, access ended 25 hours ago: past the grace", rpOpts{token: true, status: "cancelled"}, -25 * time.Hour, false},
+		{"expired, access ended 25 hours ago", rpOpts{token: true, status: "expired"}, -25 * time.Hour, false},
+		{"paused, access ended 25 hours ago", rpOpts{token: true, status: "paused"}, -25 * time.Hour, false},
+		{"active, paid days left", rpOpts{token: true}, 10 * day, true},
+		{"active, in a retry round (access ended 10 days ago)", rpOpts{token: true}, -10 * day, true},
+		{"active, access ended just inside the window", rpOpts{token: true}, -(rollingbilling.ActiveMandateAccessWindow - day), true},
+		{"active, access ended past the window (stuck, no longer charging)", rpOpts{token: true}, -(rollingbilling.ActiveMandateAccessWindow + day), false},
+		{"one-time purchase, days left", rpOpts{}, 10 * day, true},
+		{"one-time purchase (status active for ever), ended an hour ago: inside the grace", rpOpts{}, -time.Hour, true},
+		{"one-time purchase (status active for ever), ended 25 hours ago", rpOpts{}, -25 * time.Hour, false},
 	}
-	if active() {
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			if c.endsIn != 0 {
+				at := r.now.Add(c.endsIn)
+				c.o.access = &at
+			}
+			r.payment(c.o)
+			got, err := r.repo.IsSubscriptionActive(r.user, r.app, r.now)
+			must(t, err)
+			if got != c.want {
+				t.Fatalf("active = %v, want %v", got, c.want)
+			}
+		})
+	}
+
+	r := newRig(t)
+	if ok, _ := r.repo.IsSubscriptionActive(r.user, r.app, r.now); ok {
 		t.Fatal("no rows: not active")
 	}
-	// a paid cycle alone grants nothing: access comes from access_valid_until
-	r.payment(rpOpts{token: true, cycle: "paid", cycleNum: 0})
-	if active() {
-		t.Fatal("a row with a paid cycle but NULL access_valid_until must not be active")
-	}
-	// a cancelled recurring payment keeps the access it paid for (the check ignores status)
+	end := r.now.Add(10 * day)
 	r.payment(rpOpts{token: true, status: "cancelled", access: &end})
-	if !active() {
-		t.Fatal("access_valid_until in the future must be active whatever the status")
+	if ok, _ := r.repo.IsSubscriptionActive(r.user, r.app, end.Add(-time.Second)); !ok {
+		t.Fatal("active just before access_valid_until")
 	}
-	ok, _ := r.repo.IsSubscriptionActive(r.user, r.app, end.Add(23*time.Hour))
-	if !ok {
-		t.Fatal("the 24h grace must apply")
+	if ok, _ := r.repo.IsSubscriptionActive(r.user, r.app, end.Add(rollingbilling.OldStackAccessGrace-time.Second)); !ok {
+		t.Fatal("active inside the grace")
 	}
-	if ok, _ := r.repo.IsSubscriptionActive(r.user, r.app, end.Add(25*time.Hour)); ok {
-		t.Fatal("past the grace: not active")
+	if ok, _ := r.repo.IsSubscriptionActive(r.user, r.app, end.Add(rollingbilling.OldStackAccessGrace)); ok {
+		t.Fatal("not active at access_valid_until + grace")
 	}
 	if ok, _ := r.repo.IsSubscriptionActive(uuid.New(), r.app, r.now); ok {
 		t.Fatal("another user is not active")

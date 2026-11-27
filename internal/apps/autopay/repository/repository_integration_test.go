@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go-backend/internal/apps/autopay/models"
+	"go-backend/internal/common/rollingbilling"
 
 	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
@@ -347,8 +348,8 @@ func TestIsSubscriptionActiveAndTrialUsed(t *testing.T) {
 	if used, _ := f.repo.HasCompletedAuthorizationPayment(uid, app); !used {
 		t.Fatal("a paid cycle 0 means the trial is used")
 	}
-	if active, _ := f.repo.IsSubscriptionActive(uid, app, f.now.Add(60*24*time.Hour)); active {
-		t.Fatal("past the end of every cycle (+24h grace) must not be active")
+	if active, _ := f.repo.IsSubscriptionActive(uid, app, accessEnd.Add(rollingbilling.ActiveMandateAccessWindow+time.Hour)); active {
+		t.Fatal("past access_valid_until and the active-mandate window the mandate must not be active")
 	}
 	if active, _ := f.repo.IsSubscriptionActive(uuid.New(), app, f.now); active {
 		t.Fatal("another user is not active")
@@ -426,44 +427,56 @@ func TestLookupsAreScopedByConfig(t *testing.T) {
 	}
 }
 
-// Access ends at access_valid_until: recurring mandates get models.RecurringCycleGrace past it, one-time payments end
-// exactly at it.
-func TestIsSubscriptionActiveCycleBoundaryAndRecurringOnlyGrace(t *testing.T) {
+// Access is access_valid_until, plus rollingbilling.ActiveMandateAccessWindow for an ACTIVE recurring mandate (the retry rounds
+// between two paid periods). Cancelled, expired and paused mandates, and one-time purchases (status active for ever), get
+// exactly their paid days.
+func TestIsSubscriptionActiveIsAccessValidUntilPlusTheActiveMandateWindow(t *testing.T) {
 	f := newFixture(t)
 	app := f.cfg.AppName
-	end := f.now.Add(30 * 24 * time.Hour) // newCycle's end_at
+	day := 24 * time.Hour
 
-	// recurring: access valid until `end`
-	f.newCycle(t, 0, models.BillingCycleStatusPaid, nil)
-	must(t, f.db.Model(&models.AutopayMandate{}).Where("id = ?", f.mandate.ID).Update("access_valid_until", end).Error)
-	recurring := f.mandate.UserID
+	mandate := func(typ models.PaymentType, status models.MandateStatus, endsIn time.Duration, setAccess bool) uuid.UUID {
+		end := f.now.Add(endsIn)
+		m := models.AutopayMandate{
+			UserID: newUser(t, f.db), AppName: app, GatewayConfigID: f.cfg.ID, PaymentType: typ,
+			MerchantAutopayID: "m-" + uuid.NewString(), Status: status, MaxDebitAmount: 9900,
+			BillingFrequency: "monthly", StartAt: &f.now, EndAt: &end,
+		}
+		if setAccess {
+			m.AccessValidUntil = &end
+		}
+		must(t, f.repo.CreateMandate(nil, &m))
+		return m.UserID
+	}
+	rec, one := models.PaymentTypeRecurring, models.PaymentTypeOneTime
 	for _, c := range []struct {
-		at   time.Time
-		want bool
+		name   string
+		user   uuid.UUID
+		active bool
 	}{
-		{end.Add(-time.Second), true},
-		{end.Add(models.RecurringCycleGrace - time.Second), true}, // grace: the next cycle row may not exist yet
-		{end.Add(models.RecurringCycleGrace), false},
+		{"recurring active, paid days left", mandate(rec, models.MandateStatusActive, 10*day, true), true},
+		{"recurring active, in a retry round (access ended 10 days ago)", mandate(rec, models.MandateStatusActive, -10*day, true), true},
+		{"recurring active, access ended just inside the window", mandate(rec, models.MandateStatusActive, -(rollingbilling.ActiveMandateAccessWindow - day), true), true},
+		{"recurring active, access ended past the window (stuck)", mandate(rec, models.MandateStatusActive, -(rollingbilling.ActiveMandateAccessWindow + day), true), false},
+		{"recurring active, NULL access", mandate(rec, models.MandateStatusActive, 10*day, false), false},
+		{"recurring cancelled, paid days left", mandate(rec, models.MandateStatusCancelled, 10*day, true), true},
+		{"recurring cancelled, ended an hour ago (no grace)", mandate(rec, models.MandateStatusCancelled, -time.Hour, true), false},
+		{"recurring expired, ended an hour ago", mandate(rec, models.MandateStatusExpired, -time.Hour, true), false},
+		{"recurring paused, ended an hour ago", mandate(rec, models.MandateStatusPaused, -time.Hour, true), false},
+		{"one-time, days left", mandate(one, models.MandateStatusActive, 10*day, true), true},
+		{"one-time (active for ever), ended an hour ago", mandate(one, models.MandateStatusActive, -time.Hour, true), false},
 	} {
-		if got, _ := f.repo.IsSubscriptionActive(recurring, app, c.at); got != c.want {
-			t.Fatalf("recurring at end%+v: active=%v, want %v", c.at.Sub(end), got, c.want)
+		if got, err := f.repo.IsSubscriptionActive(c.user, app, f.now); err != nil || got != c.active {
+			t.Errorf("%s: active=%v (err %v), want %v", c.name, got, err, c.active)
 		}
 	}
-
-	// one-time: a separate user with a paid cycle 0 ending at `end` gets no grace
-	oneTime := models.AutopayMandate{
-		UserID: newUser(t, f.db), AppName: app, GatewayConfigID: f.cfg.ID, PaymentType: models.PaymentTypeOneTime,
-		MerchantAutopayID: "m-" + uuid.NewString(), Status: models.MandateStatusActive, MaxDebitAmount: 9900,
-		BillingFrequency: "monthly", StartAt: &f.now, EndAt: &end, AccessValidUntil: &end,
+	// the boundary: a cancelled mandate is active just before its access ends and not at that instant
+	end := f.now.Add(5 * day)
+	u := mandate(rec, models.MandateStatusCancelled, 5*day, true)
+	if got, _ := f.repo.IsSubscriptionActive(u, app, end.Add(-time.Second)); !got {
+		t.Error("active just before access_valid_until")
 	}
-	must(t, f.repo.CreateMandate(nil, &oneTime))
-	must(t, f.repo.CreateBillingCycle(nil, &models.AutopayBillingCycle{
-		AutopayMandateID: oneTime.ID, CycleNumber: 0, StartAt: f.now, EndAt: &end, Amount: 9900, Status: models.BillingCycleStatusPaid,
-	}))
-	if got, _ := f.repo.IsSubscriptionActive(oneTime.UserID, app, end.Add(-time.Second)); !got {
-		t.Fatal("one-time: active just before end_at")
-	}
-	if got, _ := f.repo.IsSubscriptionActive(oneTime.UserID, app, end); got {
-		t.Fatal("one-time: must not be active at end_at (no grace)")
+	if got, _ := f.repo.IsSubscriptionActive(u, app, end); got {
+		t.Error("not active at access_valid_until")
 	}
 }
