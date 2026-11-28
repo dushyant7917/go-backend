@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	pkgrazorpay "go-backend/pkg/razorpay"
 
 	"github.com/getsentry/sentry-go"
+	"github.com/google/uuid"
 )
 
 // Two steps of every reconcile_payments run (12:55 AM IST, before the retry / new-cycle notice crons, and 5:20 AM IST, after
@@ -29,11 +29,16 @@ import (
 //     H3  latest cycle failed/skipped/cancelled on a still ACTIVE payment       -> next_charge_at = now (a fresh round starts)
 //
 //     It runs AFTER the normal reconciliation of pending attempts and refreshes the real state from Razorpay first (a stale
-//     date can simply mean a missed webhook, and charging again would double-charge): the token (a cancelled / expired /
-//     paused token is applied locally or skipped and NOT healed) and, for H2/H3, the latest attempt's order (a payment that
-//     was captured is applied instead of charged again). A Razorpay error skips the payment for the night. Bounded
-//     (staleScheduleBatch per run, oldest first; Sentry is told the backlog) so a bug or an outage can never become a
-//     same-night mass debit. Payments past their own end_at (the token expired) are expired, not rescheduled.
+//     date can simply mean a missed webhook, and charging again would double-charge): the token (a paused / cancelled /
+//     expired token is applied locally, see syncTokenStatus, and NOT healed) and, for H2/H3, the latest attempt's order (a
+//     payment that was captured is applied instead of charged again). A Razorpay error, or a token status we do not act on,
+//     skips the payment for the night and is reported to Sentry. The cap (staleScheduleBatch per run, oldest first; Sentry is
+//     told the backlog) is on payments HEALED, because healing is what creates debits: a bug or an outage can never become a
+//     same-night mass debit, while checking status is not limited and rows that cannot be healed never use up its slots
+//     (rollingbilling.Sweep). Payments past their own end_at (the token expired) are expired, not rescheduled.
+//
+//  0. RefreshTokenStatuses (token_status.go) runs before the sweeper: it syncs the token status of the payments the notice and
+//     charge crons are about to process.
 //
 //  2. CancelRetiredTokens: a recurring payment we retired ourselves (the ladder ran out) still has a live Razorpay token,
 //     which bills the gateway's maintenance fee. failCycleAndExpire flags it (metadata.gateway_cancel_pending) and this step
@@ -105,41 +110,23 @@ func (s *recurringPaymentService) HealStaleSchedules() error {
 		fmt.Printf("[%s] expired %d active recurring payments past their end_at\n", name, len(past))
 	}
 
-	cands, err := s.repo.FindStaleRecurringPayments(windowStart, now.Add(-closedCycleSettleTime), now, staleScheduleBatch+1)
-	if err != nil {
-		return fmt.Errorf("find stale recurring payments: %w", err)
-	}
-	backlog := false
-	if len(cands) > staleScheduleBatch {
-		cands, backlog = cands[:staleScheduleBatch], true
-	}
-	if len(cands) == 0 {
-		return nil
-	}
-
-	var mu sync.Mutex
-	healed := map[rollingbilling.StaleKind]int{}
-	skipped := 0
-	parallel.ForEach(cands, func(rp models.RecurringPayment) error {
-		kind, ok := s.healStaleSchedule(rp, windowStart)
-		mu.Lock()
-		defer mu.Unlock()
-		if ok {
-			healed[kind]++
-		} else {
-			skipped++
-		}
-		return nil
-	}, name)
-
-	total, summary := rollingbilling.SummarizeHealed(healed)
-	if total > 0 || backlog {
-		msg := fmt.Sprintf("[recurring_payment sweeper] put %d stale recurring payments back on schedule (%s), %d skipped (settled or Razorpay state not usable)", total, summary, skipped)
-		if backlog {
-			msg += fmt.Sprintf("; MORE THAN %d are stale, the rest wait for the next run", staleScheduleBatch)
-		}
+	settledBefore := now.Add(-closedCycleSettleTime)
+	rep, err := rollingbilling.Sweep(staleScheduleBatch,
+		func(limit int, excluding []uuid.UUID) ([]models.RecurringPayment, error) {
+			return s.repo.FindStaleRecurringPayments(windowStart, settledBefore, now, limit, excluding)
+		},
+		func(rp models.RecurringPayment) uuid.UUID { return rp.ID },
+		func(rp models.RecurringPayment) (rollingbilling.StaleKind, rollingbilling.SweepOutcome) {
+			return s.healStaleSchedule(rp, windowStart)
+		},
+		name)
+	if rep.NeedsAlert() {
+		msg := rep.Message("[recurring_payment]", staleScheduleBatch)
 		fmt.Println(msg)
 		sentry.CaptureMessage(msg)
+	}
+	if err != nil {
+		return fmt.Errorf("find stale recurring payments: %w", err)
 	}
 	return nil
 }
@@ -150,68 +137,58 @@ func (s *recurringPaymentService) expirePastEnd(rp models.RecurringPayment) erro
 	if err != nil {
 		bc = nil
 	}
-	return s.applyTokenEnded(&rp, bc, models.RecurringPaymentStatusExpired)
+	_, err = s.applyTokenEnded(&rp, bc, models.RecurringPaymentStatusExpired)
+	return err
 }
 
 // applyTokenEnded records locally that the token is gone: the payment takes the status, stops being scheduled, and its
 // pending cycle is closed so it stops counting as an open round (the same effect as the token.cancelled webhook). The sweeper holds its copy of the payment across slow, rate-limited Razorpay calls, so this writes ONLY the columns it changes
 // and only while the payment / cycle are still live (a full save of the stale copy could undo a payment that was recorded
-// meanwhile).
-func (s *recurringPaymentService) applyTokenEnded(rp *models.RecurringPayment, bc *models.BillingCycle, status models.RecurringPaymentStatus) error {
+// meanwhile). It reports whether it changed anything: false means a webhook (or another run) had already ended the payment.
+func (s *recurringPaymentService) applyTokenEnded(rp *models.RecurringPayment, bc *models.BillingCycle, status models.RecurringPaymentStatus) (bool, error) {
 	cycleStatus := models.BillingCycleStatusFailed
 	if status == models.RecurringPaymentStatusCancelled {
 		cycleStatus = models.BillingCycleStatusCancelled
 	}
+	changed := false
 	tx := s.repo.BeginTransaction()
 	if bc != nil {
-		if _, err := s.repo.CloseBillingCycleIfPending(tx, bc.ID, cycleStatus); err != nil {
+		closed, err := s.repo.CloseBillingCycleIfPending(tx, bc.ID, cycleStatus)
+		if err != nil {
 			s.repo.RollbackTransaction(tx)
-			return fmt.Errorf("close the pending cycle: %w", err)
+			return false, fmt.Errorf("close the pending cycle: %w", err)
 		}
+		changed = changed || closed
 	}
-	if _, err := s.repo.EndRecurringPaymentIfLive(tx, rp.ID, status); err != nil {
+	ended, err := s.repo.EndRecurringPaymentIfLive(tx, rp.ID, status)
+	if err != nil {
 		s.repo.RollbackTransaction(tx)
-		return fmt.Errorf("end the recurring payment: %w", err)
+		return false, fmt.Errorf("end the recurring payment: %w", err)
 	}
-	return s.repo.CommitTransaction(tx)
+	changed = changed || ended
+	if err := s.repo.CommitTransaction(tx); err != nil {
+		return false, err
+	}
+	return changed, nil
 }
 
-// healStaleSchedule heals one payment; it reports what was wrong and whether the schedule was changed.
-func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, windowStart time.Time) (rollingbilling.StaleKind, bool) {
+// healStaleSchedule heals one payment; it reports what was wrong and what the sweeper did (see rollingbilling.SweepOutcome).
+func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, windowStart time.Time) (rollingbilling.StaleKind, rollingbilling.SweepOutcome) {
 	name := "HealStaleSchedules"
 	bc, err := s.repo.FindLatestBillingCycleByRecurringPayment(rp.ID)
 	if err != nil || bc == nil || rp.TokenID == nil || rp.RazorpayCustomerID == nil {
-		return "", false
-	}
-	client, err := s.tokenClient(rp.AppName)
-	if err != nil {
-		fmt.Printf("[%s] %v\n", name, err)
-		return "", false
+		return "", rollingbilling.SweepSkipped
 	}
 
-	// 1. the token: a cancelled / expired token is applied locally and not healed; a paused or unknown one is skipped
-	tok, err := retryTokenCall(func() (*pkgrazorpay.Token, error) {
-		waitForRateLimit(s.paymentLimiter)
-		return client.FetchToken(context.Background(), *rp.RazorpayCustomerID, *rp.TokenID)
-	})
-	if err != nil {
-		fmt.Printf("[%s] cannot check token of recurring_payment %s, skipping tonight: %v\n", name, rp.ID, err)
-		return "", false
-	}
-	switch strings.ToLower(tok.Status) {
-	case "confirmed":
-	case "cancelled", "cancellation_initiated":
-		if err := s.applyTokenEnded(&rp, bc, models.RecurringPaymentStatusCancelled); err != nil {
-			fmt.Printf("[%s] cannot apply the cancelled token to %s: %v\n", name, rp.ID, err)
-		}
-		return "", false
-	case "expired", "rejected":
-		if err := s.applyTokenEnded(&rp, bc, models.RecurringPaymentStatusExpired); err != nil {
-			fmt.Printf("[%s] cannot apply the %s token to %s: %v\n", name, tok.Status, rp.ID, err)
-		}
-		return "", false
-	default: // paused, initiated, ...: not ours to heal
-		return "", false
+	// 1. the token: a stale schedule can simply be a webhook we missed, so ask Razorpay. A paused / cancelled / expired token is
+	// applied locally and NOT healed; one we cannot check, or whose status we do not act on, is skipped (and alerted on)
+	switch s.syncTokenStatus(&rp, bc) {
+	case tokenSynced:
+		return "", rollingbilling.SweepSynced
+	case tokenMovedOn:
+		return "", rollingbilling.SweepMovedOn
+	case tokenUnknown:
+		return "", rollingbilling.SweepSkipped
 	}
 
 	// 2. an open or failed round: Razorpay may know a payment we missed
@@ -219,35 +196,42 @@ func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, 
 		// the calls above can have taken minutes (shared rate limiter): work on a fresh copy, and leave the payment alone if it
 		// moved on meanwhile (a webhook recorded a payment, the notice cron started a round)
 		freshRP, err := s.repo.FindRecurringPaymentByID(rp.ID)
-		if err != nil || freshRP.Status != models.RecurringPaymentStatusActive {
-			return "", false
+		if err != nil {
+			return "", rollingbilling.SweepSkipped
+		}
+		if freshRP.Status != models.RecurringPaymentStatusActive {
+			return "", rollingbilling.SweepMovedOn
 		}
 		freshBC, err := s.repo.FindLatestBillingCycleByRecurringPayment(rp.ID)
-		if err != nil || freshBC.ID != bc.ID || freshBC.Status != bc.Status {
-			return "", false
+		if err != nil {
+			return "", rollingbilling.SweepSkipped
+		}
+		if freshBC.ID != bc.ID || freshBC.Status != bc.Status {
+			return "", rollingbilling.SweepMovedOn
 		}
 		rp, bc = *freshRP, freshBC
 		attempts, err := s.repo.FindPaymentAttemptsByBillingCycle(bc.ID)
 		if err != nil {
-			return "", false
+			return "", rollingbilling.SweepSkipped
 		}
 		if n := len(attempts); n > 0 && attempts[n-1].RazorpayOrderID != nil && *attempts[n-1].RazorpayOrderID != "" {
 			pa := attempts[n-1]
 			config, err := s.getConfig(rp.AppName)
 			if err != nil {
-				return "", false
+				return "", rollingbilling.SweepSkipped
 			}
 			was := pa.Status
 			if err := s.reconcileFromOrderID(s.getRazorpayClient(config), &pa, bc, &rp); err != nil {
 				fmt.Printf("[%s] cannot check the order of %s with Razorpay, skipping tonight: %v\n", name, rp.ID, err)
-				return "", false
+				return "", rollingbilling.SweepSkipped
 			}
 			if pa.Status == models.PaymentAttemptStatusCaptured && was != models.PaymentAttemptStatusCaptured {
 				// the payment went through: settle the round instead of charging again
 				if err := s.saveRecordsInTransaction(&pa, bc, &rp); err != nil {
 					fmt.Printf("[%s] cannot save the settled round of %s: %v\n", name, rp.ID, err)
+					return "", rollingbilling.SweepSkipped
 				}
-				return "", false
+				return "", rollingbilling.SweepSynced
 			}
 		}
 	}
@@ -256,19 +240,25 @@ func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, 
 	now := time.Now().UTC()
 	if bc.Status == models.BillingCycleStatusPending {
 		moved, err := s.repo.SetCycleNextAttemptAtIfStale(bc.ID, now, windowStart)
-		if err != nil || !moved {
-			return "", false
+		if err != nil {
+			return "", rollingbilling.SweepSkipped
 		}
-		return rollingbilling.StaleH2, true
+		if !moved { // a webhook or cron moved it first
+			return "", rollingbilling.SweepMovedOn
+		}
+		return rollingbilling.StaleH2, rollingbilling.SweepHealed
 	}
 	moved, err := s.repo.SetNextChargeAtIfStale(rp.ID, now, windowStart)
-	if err != nil || !moved {
-		return "", false
+	if err != nil {
+		return "", rollingbilling.SweepSkipped
+	}
+	if !moved {
+		return "", rollingbilling.SweepMovedOn
 	}
 	if bc.Status != models.BillingCycleStatusPaid {
-		return rollingbilling.StaleH3, true
+		return rollingbilling.StaleH3, rollingbilling.SweepHealed
 	}
-	return rollingbilling.StaleH1, true
+	return rollingbilling.StaleH1, rollingbilling.SweepHealed
 }
 
 // ==================== 2. cancel the Razorpay token of a payment we retired ====================

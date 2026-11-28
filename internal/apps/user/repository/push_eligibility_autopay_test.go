@@ -14,7 +14,7 @@ import (
 //
 // Two groups get the push: NEW users who never subscribed, and LAPSED subscribers: users with a recurring mandate that is not
 // active (cancelled, expired, paused, ...; a trial, or a trial plus payments, in either billing stack) whose access ended within
-// the window and who have no access now. Access is
+// the window (or, after a retry round, whose round was closed within it) and who have no access now. Access is
 // access_valid_until (+24h grace in the old stack, none in autopay), NOT the mandate status; a user with an ACTIVE recurring mandate is left out (we are still charging them).
 func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 	dsn := os.Getenv("AUTOPAY_FULL_IT_DSN")
@@ -45,18 +45,38 @@ func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 		all = append(all, id)
 		return id
 	}
-	// access: a SQL expression for access_valid_until ("NULL" for none), e.g. "now() - interval '3 days'"
-	autopay := func(user uuid.UUID, typ, status, access string) {
+	// access: a SQL expression for access_valid_until ("NULL" for none), e.g. "now() - interval '3 days'". They return the row's id.
+	autopay := func(user uuid.UUID, typ, status, access string) uuid.UUID {
 		m := uuid.New()
 		if err := db.Exec(`INSERT INTO autopay_mandates (id, user_id, app_name, gateway_config_id, payment_type, merchant_autopay_id, status, max_debit_amount, billing_frequency, access_valid_until)
 			VALUES (?, ?, ?, ?, ?, ?, ?, 9900, 'monthly', `+access+`)`, m, user, app, cfg, typ, "ap_"+m.String(), status).Error; err != nil {
 			t.Fatal(err)
 		}
+		return m
 	}
-	razorpay := func(user uuid.UUID, status, access string) {
+	razorpay := func(user uuid.UUID, status, access string) uuid.UUID {
 		id := uuid.New()
 		if err := db.Exec(`INSERT INTO recurring_payments (id, user_id, app_name, token_id, status, max_amount, frequency, access_valid_until)
 			VALUES (?, ?, ?, ?, ?, 9900, 'monthly', `+access+`)`, id, user, app, "tok_"+id.String(), status).Error; err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// the closed round a retirement / cancellation leaves behind: the mandate's latest cycle, closed (end_at) at closedAt
+	autopayRoundClosed := func(m uuid.UUID, status, closedAt string) {
+		if err := db.Exec(`INSERT INTO autopay_billing_cycles (id, autopay_mandate_id, cycle_number, start_at, end_at, amount, status)
+			VALUES (?, ?, 1, now() - interval '60 days', `+closedAt+`, 9900, ?)`, uuid.New(), m, status).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	razorpayRoundClosed := func(rp uuid.UUID, status, closedAt string) {
+		if err := db.Exec(`INSERT INTO billing_cycles (id, recurring_payment_id, cycle_number, start_at, end_at, amount, status)
+			VALUES (?, ?, 1, now() - interval '60 days', `+closedAt+`, 9900, ?)`, uuid.New(), rp, status).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch := func(table string, id uuid.UUID) { // a routine write to the row (a bulk update, a flag cleared), which moves updated_at
+		if err := db.Exec(`UPDATE `+table+` SET updated_at = now() WHERE id = ?`, id).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -105,6 +125,49 @@ func TestPushEligibilityNewUsersAndLapsedSubscribers(t *testing.T) {
 	oldPausedLapsed := newUser(true)
 	razorpay(oldPausedLapsed, "paused", recent)
 	check("old stack: paused mandate whose access ended", oldPausedLapsed, true)
+
+	// ---- retired after a retry round: the user lost access when the round was closed, not when the paid days ended
+	retiredLong := newUser(true)
+	m1 := autopay(retiredLong, "recurring", "expired", "now() - interval '20 days'")
+	autopayRoundClosed(m1, "failed_all_attempts", "now() - interval '2 days'")
+	check("autopay: paid days ended 20 days ago, retired 2 days ago after the retry round (status went false 2 days ago)", retiredLong, true)
+
+	retiredLongOld := newUser(true)
+	r1 := razorpay(retiredLongOld, "expired", "now() - interval '20 days'")
+	razorpayRoundClosed(r1, "failed", "now() - interval '2 days'")
+	check("old stack: same", retiredLongOld, true)
+
+	cancelledInRound := newUser(true)
+	m2 := autopay(cancelledInRound, "recurring", "cancelled", "now() - interval '20 days'")
+	autopayRoundClosed(m2, "cancelled", "now() - interval '2 days'")
+	check("autopay: cancelled 2 days ago in the middle of a retry round", cancelledInRound, true)
+
+	retiredNineDaysAgo := newUser(true)
+	m3 := autopay(retiredNineDaysAgo, "recurring", "expired", "now() - interval '30 days'")
+	autopayRoundClosed(m3, "failed_all_attempts", "now() - interval '9 days'")
+	check("autopay: retired 9 days ago: the 7 days after the status went false are over", retiredNineDaysAgo, false)
+
+	retiredButPaidDaysRemain := newUser(true)
+	m4 := autopay(retiredButPaidDaysRemain, "recurring", "expired", future)
+	autopayRoundClosed(m4, "failed_all_attempts", "now() - interval '2 days'")
+	check("retired 2 days ago but paid days remain: the status is still true, no push yet", retiredButPaidDaysRemain, false)
+
+	// the regression this guards: rows lapsed months ago that were merely WRITTEN recently (the cutover touched hundreds of paused
+	// rows at once) must not be pushed as if they had just lapsed
+	touchedAutopay := newUser(true)
+	tm := autopay(touchedAutopay, "recurring", "cancelled", longAgo)
+	touch("autopay_mandates", tm)
+	check("autopay: lapsed 30 days ago, row updated just now", touchedAutopay, false)
+	touchedOld := newUser(true)
+	tr := razorpay(touchedOld, "paused", longAgo)
+	touch("recurring_payments", tr)
+	check("old stack: paused and lapsed 30 days ago, row updated just now", touchedOld, false)
+
+	// a paid cycle's end_at is not a lapse time: a mandate whose latest cycle is PAID is measured from its paid days only
+	paidCycleRecentEnd := newUser(true)
+	m5 := autopay(paidCycleRecentEnd, "recurring", "cancelled", longAgo)
+	autopayRoundClosed(m5, "paid", "now() - interval '2 days'")
+	check("autopay: latest cycle is paid (its end_at is the next round's start, not a lapse)", paidCycleRecentEnd, false)
 
 	// ---- not eligible
 	oneTime := newUser(true)

@@ -42,14 +42,18 @@ type sweepRepo struct {
 	repo.RecurringPaymentRepository
 	mu sync.Mutex
 
-	stale     []models.RecurringPayment
-	pastEnd   []models.RecurringPayment
-	pending   []models.RecurringPayment // flagged for token cancellation
-	cycles    map[uuid.UUID]*models.BillingCycle
-	attempts  map[uuid.UUID][]models.PaymentAttempt
-	staleCall struct{ limit int }
+	stale    []models.RecurringPayment
+	pastEnd  []models.RecurringPayment
+	pending  []models.RecurringPayment // flagged for token cancellation
+	cycles   map[uuid.UUID]*models.BillingCycle
+	attempts map[uuid.UUID][]models.PaymentAttempt
 
+	newCycles        []models.RecurringPayment // the notice crons' and the debit crons' selections (the nightly token-status refresh)
+	retries          []models.RecurringPayment
+	debits           []models.RecurringPayment
+	savedAttempts    []*models.PaymentAttempt // attempts saved through UpdatePaymentAttempt
 	movedNextCharge  []uuid.UUID
+	pausedIDs        []uuid.UUID // targeted SetRecurringPaymentStatusIf(active -> paused) writes
 	movedNextAttempt []uuid.UUID
 	cleared          []uuid.UUID
 	savedRPs         []*models.RecurringPayment
@@ -57,15 +61,77 @@ type sweepRepo struct {
 	closedCycles     []closedCall
 	savedCycles      []*models.BillingCycle
 	staleResult      bool // what the conditional updates report (false = someone else moved it first)
+	endNoop          bool // EndRecurringPaymentIfLive / CloseBillingCycleIfPending change nothing (a webhook ended the payment first)
 }
 
 func newSweepRepo() *sweepRepo {
 	return &sweepRepo{cycles: map[uuid.UUID]*models.BillingCycle{}, attempts: map[uuid.UUID][]models.PaymentAttempt{}, staleResult: true}
 }
 
-func (r *sweepRepo) FindStaleRecurringPayments(_, _, _ time.Time, limit int) ([]models.RecurringPayment, error) {
-	r.staleCall.limit = limit
-	return r.stale, nil
+// FindStaleRecurringPayments is the real query's contract: the stale rows, oldest first, minus the excluded ones, and a row that was
+// healed, ended or paused is no longer stale.
+func (r *sweepRepo) FindStaleRecurringPayments(_, _, _ time.Time, limit int, excluding []uuid.UUID) ([]models.RecurringPayment, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	gone := map[uuid.UUID]bool{}
+	for _, id := range excluding {
+		gone[id] = true
+	}
+	for _, id := range r.movedNextCharge {
+		gone[id] = true
+	}
+	for _, id := range r.pausedIDs {
+		gone[id] = true
+	}
+	for _, e := range r.ended {
+		gone[e.id] = true
+	}
+	var out []models.RecurringPayment
+	for _, rp := range r.stale {
+		if gone[rp.ID] {
+			continue
+		}
+		if c, ok := r.cycles[rp.ID]; ok && (r.movedAttemptOf(c.ID)) {
+			continue
+		}
+		if len(out) == limit {
+			break
+		}
+		out = append(out, rp)
+	}
+	return out, nil
+}
+func (r *sweepRepo) movedAttemptOf(cycleID uuid.UUID) bool {
+	for _, id := range r.movedNextAttempt {
+		if id == cycleID {
+			return true
+		}
+	}
+	return false
+}
+func (r *sweepRepo) FindRecurringPaymentsForNewBillingCycle(_, _ time.Time) ([]models.RecurringPayment, error) {
+	return r.newCycles, nil
+}
+func (r *sweepRepo) FindRecurringPaymentsForRetry(_, _ time.Time) ([]models.RecurringPayment, error) {
+	return r.retries, nil
+}
+func (r *sweepRepo) FindActiveRecurringPaymentsWithAttemptDueBefore(time.Time) ([]models.RecurringPayment, error) {
+	return r.debits, nil
+}
+func (r *sweepRepo) UpdatePaymentAttempt(_ *gorm.DB, pa *models.PaymentAttempt) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := *pa
+	r.savedAttempts = append(r.savedAttempts, &cp)
+	return nil
+}
+func (r *sweepRepo) SetRecurringPaymentStatusIf(id uuid.UUID, _ []models.RecurringPaymentStatus, to models.RecurringPaymentStatus) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if to == models.RecurringPaymentStatusPaused {
+		r.pausedIDs = append(r.pausedIDs, id)
+	}
+	return true, nil
 }
 func (r *sweepRepo) FindActiveRecurringPaymentsPastEnd(time.Time, int) ([]models.RecurringPayment, error) {
 	return r.pastEnd, nil
@@ -76,12 +142,18 @@ func (r *sweepRepo) FindRecurringPaymentsPendingTokenCancel(int) ([]models.Recur
 func (r *sweepRepo) EndRecurringPaymentIfLive(_ *gorm.DB, id uuid.UUID, status models.RecurringPaymentStatus) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.endNoop {
+		return false, nil
+	}
 	r.ended = append(r.ended, endedCall{id, status})
 	return true, nil
 }
 func (r *sweepRepo) CloseBillingCycleIfPending(_ *gorm.DB, id uuid.UUID, status models.BillingCycleStatus) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.endNoop {
+		return false, nil
+	}
 	r.closedCycles = append(r.closedCycles, closedCall{id, status})
 	return true, nil
 }
@@ -281,14 +353,32 @@ func TestHealStaleSchedulesAppliesWhatRazorpayReportsInsteadOfHealing(t *testing
 	}
 }
 
-func TestHealStaleSchedulesSkipsWhatItCannotBeSureAbout(t *testing.T) {
-	paused, errCase := &fakeToken{fetch: func(_, tok string) (*pkgrazorpay.Token, error) {
+func TestHealStaleSchedulesMarksAPausedTokenPausedInsteadOfHealingIt(t *testing.T) {
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPending, 3)
+	r.stale, r.cycles[rp.ID] = []models.RecurringPayment{rp}, bc
+	svc := newSweepService(t, r, &fakeToken{fetch: func(_, tok string) (*pkgrazorpay.Token, error) {
 		return &pkgrazorpay.Token{ID: tok, Status: "paused"}, nil
-	}},
-		&fakeToken{fetch: func(_, _ string) (*pkgrazorpay.Token, error) {
-			return nil, apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "nope")
-		}}
-	for name, tok := range map[string]*fakeToken{"a paused token": paused, "a token that cannot be fetched": errCase} {
+	}})
+	if err := svc.HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.pausedIDs) != 1 || r.pausedIDs[0] != rp.ID {
+		t.Fatalf("a paused token must mark the payment paused, got %v", r.pausedIDs)
+	}
+	if len(r.movedNextCharge)+len(r.movedNextAttempt) != 0 || len(r.ended) != 0 || len(r.closedCycles) != 0 || len(r.savedRPs) != 0 {
+		t.Errorf("a paused payment is not healed, ended or saved over: its schedule and open round stay as they are")
+	}
+}
+
+func TestHealStaleSchedulesSkipsWhatItCannotBeSureAbout(t *testing.T) {
+	failing := &fakeToken{fetch: func(_, _ string) (*pkgrazorpay.Token, error) {
+		return nil, apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "nope")
+	}}
+	initiated := &fakeToken{fetch: func(_, tok string) (*pkgrazorpay.Token, error) {
+		return &pkgrazorpay.Token{ID: tok, Status: "initiated"}, nil
+	}}
+	for name, tok := range map[string]*fakeToken{"a token that cannot be fetched": failing, "a token in a status we do not act on": initiated} {
 		r := newSweepRepo()
 		rp, bc := activePayment(models.BillingCycleStatusPaid, 2)
 		r.stale = []models.RecurringPayment{rp}
@@ -297,7 +387,7 @@ func TestHealStaleSchedulesSkipsWhatItCannotBeSureAbout(t *testing.T) {
 		if err := svc.HealStaleSchedules(); err != nil {
 			t.Fatal(err)
 		}
-		if len(r.movedNextCharge) != 0 || len(r.savedRPs) != 0 || len(r.ended) != 0 {
+		if len(r.movedNextCharge) != 0 || len(r.savedRPs) != 0 || len(r.ended) != 0 || len(r.pausedIDs) != 0 {
 			t.Errorf("%s: must be left alone, moved=%v saved=%d ended=%d", name, r.movedNextCharge, len(r.savedRPs), len(r.ended))
 		}
 	}
@@ -337,11 +427,48 @@ func TestHealStaleSchedulesIsBoundedPerRun(t *testing.T) {
 	if err := newSweepService(t, r, &fakeToken{}).HealStaleSchedules(); err != nil {
 		t.Fatal(err)
 	}
-	if r.staleCall.limit != 3 {
-		t.Errorf("must ask for batch+1 to detect a backlog, asked for %d", r.staleCall.limit)
-	}
 	if len(r.movedNextCharge) != 2 {
 		t.Errorf("one run heals one batch, healed %d", len(r.movedNextCharge))
+	}
+}
+
+// The cap is on rows HEALED (healing is what creates debits), so rows that cannot be healed must not use up its slots: two
+// payments the sweeper can never check sit ahead of three healable ones and a batch of two still heals two.
+func TestHealStaleSchedulesCapCountsHealedRowsNotExaminedOnes(t *testing.T) {
+	old := staleScheduleBatch
+	staleScheduleBatch = 2
+	t.Cleanup(func() { staleScheduleBatch = old })
+	r := newSweepRepo()
+	broken := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		rp, bc := activePayment(models.BillingCycleStatusPaid, 2)
+		broken[*rp.TokenID] = true
+		r.stale = append(r.stale, rp)
+		r.cycles[rp.ID] = bc
+	}
+	for i := 0; i < 3; i++ {
+		rp, bc := activePayment(models.BillingCycleStatusPaid, 2)
+		r.stale = append(r.stale, rp)
+		r.cycles[rp.ID] = bc
+	}
+	tok := &fakeToken{fetch: func(_, token string) (*pkgrazorpay.Token, error) {
+		if broken[token] {
+			return nil, apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "nope")
+		}
+		return &pkgrazorpay.Token{ID: token, Status: "confirmed"}, nil
+	}}
+	if err := newSweepService(t, r, tok).HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.movedNextCharge) != 2 {
+		t.Fatalf("two healable payments must be healed although two unhealable ones come first, healed %d", len(r.movedNextCharge))
+	}
+	for _, id := range r.movedNextCharge {
+		for _, rp := range r.stale[:2] {
+			if id == rp.ID {
+				t.Fatal("an unhealable payment was healed")
+			}
+		}
 	}
 }
 

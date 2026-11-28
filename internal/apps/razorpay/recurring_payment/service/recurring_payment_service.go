@@ -64,8 +64,9 @@ type RecurringPaymentService interface {
 	ReconcilePayments() error        // Cron D: Sync state from Razorpay for missed webhooks
 
 	// Steps of every reconcile_payments run (12:55 and 5:20 AM IST; see sweeper.go)
-	HealStaleSchedules() error  // put payments the notice crons can never pick up back on schedule
-	CancelRetiredTokens() error // cancel, at Razorpay, the tokens of payments we expired ourselves
+	RefreshTokenStatuses() error // sync the Razorpay token status of the payments tonight's crons are about to notify or debit
+	HealStaleSchedules() error   // put payments the notice crons can never pick up back on schedule
+	CancelRetiredTokens() error  // cancel, at Razorpay, the tokens of payments we expired ourselves
 }
 
 // recurringPaymentService implements RecurringPaymentService interface
@@ -305,9 +306,28 @@ func (s *recurringPaymentService) roundAttempts(billingCycleID uuid.UUID, curren
 	return out
 }
 
+// metadataKeyTokenNotBillable marks a failed attempt rejected because the token cannot be billed at all (paused, cancelled or
+// expired at Razorpay): like metadataKeyNotCounted it does not count toward the ladder, but it is not an outage, so it does not use
+// up the per-round allowance of outage attempts (rollingbilling.MaxUncountedAttemptsPerRound).
+const metadataKeyTokenNotBillable = "token_not_billable"
+
 // attemptCounts says whether an attempt counts toward the ladder and the end of the mandate: all do, except one that failed
-// for a reason that says nothing about the customer (metadataKeyNotCounted).
-func attemptCounts(a models.PaymentAttempt) bool { return a.Metadata[metadataKeyNotCounted] != true }
+// for a reason that says nothing about the customer (metadataKeyNotCounted, metadataKeyTokenNotBillable).
+func attemptCounts(a models.PaymentAttempt) bool {
+	return a.Metadata[metadataKeyNotCounted] != true && a.Metadata[metadataKeyTokenNotBillable] != true
+}
+
+// outageAttempts is how many of the attempts were written off as Razorpay's or the network's fault (metadataKeyNotCounted): the
+// ones that use up rollingbilling.MaxUncountedAttemptsPerRound.
+func outageAttempts(attempts []models.PaymentAttempt) int {
+	n := 0
+	for _, a := range attempts {
+		if a.Metadata[metadataKeyNotCounted] == true {
+			n++
+		}
+	}
+	return n
+}
 
 // countedAttempts is how many of the attempts count (see attemptCounts).
 func countedAttempts(attempts []models.PaymentAttempt) int {
@@ -1919,6 +1939,12 @@ func (s *recurringPaymentService) handleOrderCreationError(
 		}
 		return fmt.Errorf("token invalid, marked as expired: %w", err)
 	}
+	// A rejection we do not recognise (not one of the codes above, and not a transient Razorpay / network failure) can be a token
+	// that is paused, cancelled or expired. One status fetch tells: if so the status is applied (token_status.go) instead of the
+	// payment failing the same way every night until it falls out of the crons' look-back window.
+	if !isRetryableRazorpayError(err) && s.syncTokenStatus(rp, bc).blocksBilling() {
+		return fmt.Errorf("token not billable at Razorpay, its status was applied: %w", err)
+	}
 	return fmt.Errorf("failed to create order: %w", err)
 }
 
@@ -2299,10 +2325,23 @@ func (s *recurringPaymentService) handleRecurringPaymentError(
 		recurringPayment.Status = models.RecurringPaymentStatusExpired
 		closePendingCycle(billingCycle, models.BillingCycleStatusFailed)
 		needsRPUpdate = true
+	} else if billingCycle.CycleNumber > 0 && !isRetryableRazorpayError(err) && s.syncTokenStatus(recurringPayment, billingCycle).blocksBilling() {
+		// A rejection we do not recognise, and Razorpay says the token cannot be billed (paused, cancelled or expired): that is
+		// not the customer's payment failing, so the attempt does not count toward the ladder. syncTokenStatus has already
+		// applied the status with targeted writes (and closed the round for a cancelled / expired token), so only the attempt is
+		// saved: saving the cycle and payment we hold would undo it.
+		if pa.Metadata == nil {
+			pa.Metadata = utils.Metadata{}
+		}
+		pa.Metadata[metadataKeyTokenNotBillable] = true
+		if updateErr := s.repo.UpdatePaymentAttempt(nil, pa); updateErr != nil {
+			return fmt.Errorf("failed to update payment attempt: %w", updateErr)
+		}
+		return fmt.Errorf("token not billable at Razorpay, its status was applied and the attempt not counted: %w", err)
 	} else if billingCycle.CycleNumber > 0 {
 		// Generic error on a billing cycle
 		stored := s.roundAttempts(billingCycle.ID, nil)
-		uncounted := len(stored) - countedAttempts(stored)
+		uncounted := outageAttempts(stored)
 		switch {
 		case isRetryableRazorpayError(err) && uncounted < rollingbilling.MaxUncountedAttemptsPerRound:
 			// Razorpay or the network failed (not the customer's payment): the attempt does not count toward ending the

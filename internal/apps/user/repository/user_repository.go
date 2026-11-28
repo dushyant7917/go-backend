@@ -156,10 +156,13 @@ func (r *userRepository) FindByApp(appName string) ([]models.User, error) {
 //   - new users: created within the last newUserDays days, have a push token, and have no active subscription or recurring
 //     payment (old Razorpay stack or the unified autopay system), OR
 //   - lapsed subscribers: have a recurring mandate (old Razorpay stack or autopay) that is NOT active (cancelled, expired,
-//     paused, ...; a one-time purchase is not a mandate) whose ACCESS ended within the last lapsedSubscriberDays days, and
-//     have no access now. That covers a trial that was never paid and a trial plus payments. Access is what the subscription-status check uses:
-//     access_valid_until (+24h in the old stack), not the mandate's status, because a mandate can be cancelled or retired while the access it paid
-//     for runs on: such a user is not pushed until the access ends. A user with an active recurring mandate is left out too
+//     paused, ...; a one-time purchase is not a mandate) whose access STOPPED within the last lapsedSubscriberDays days, and
+//     have no access now. That covers a trial that was never paid and a trial plus payments. "Stopped" is the moment the
+//     subscription-status check started returning false for the user: the end of the paid access (access_valid_until, +24h in
+//     the old stack), or, when the mandate stayed active past it in a retry round, the moment that round was closed because the
+//     mandate was retired or cancelled (the latest cycle's end_at), whichever is later. So the window counts from the first moment the user is shown as not
+//     subscribed, never from earlier. A mandate can be cancelled or retired while the access it paid for runs on: such a user
+//     is not pushed until the access ends. A user with an active recurring mandate is left out too
 //     (we are still charging them, and the status check gives them access), and any access they still hold through a
 //     one-time purchase counts as access.
 func (r *userRepository) FindUsersEligibleForPushNotification(appName string, newUserDays, lapsedSubscriberDays int) ([]models.User, error) {
@@ -172,6 +175,17 @@ func (r *userRepository) FindUsersEligibleForPushNotification(appName string, ne
 	// in both stacks): the old stack keeps rollingbilling.OldStackAccessGrace past access_valid_until, autopay none
 	oldEnd := fmt.Sprintf(`(recurring_payments.access_valid_until + interval '%d seconds')`, int64(rollingbilling.OldStackAccessGrace.Seconds()))
 	const autopayEnd = `autopay_mandates.access_valid_until`
+	// the moment the status check STARTED returning false for such a mandate: its paid days end, or (later) the round that was
+	// retried until the mandate was retired / cancelled closed, because while the mandate is active (a retry round, up to about
+	// 27 days) the check keeps saying "has access" past the paid days. A round closed that way gets its end_at at that moment
+	// (failed / failed_all_attempts for the ladder running out, cancelled for a cancellation), and nothing else writes it. NOT the
+	// mandate's updated_at: bulk updates and routine writes to old rows move it (the cutover touched hundreds of paused rows), which
+	// would push users who lapsed months ago. A paid cycle's end_at is not a lapse time either, so only those closed statuses count.
+	// A mandate paused in the middle of a round closes nothing, so it is measured from its paid days only.
+	oldLapse := `GREATEST(` + oldEnd + `, (SELECT bc.end_at FROM billing_cycles bc WHERE bc.recurring_payment_id = recurring_payments.id AND bc.status IN ('failed', 'cancelled')
+		AND bc.cycle_number = (SELECT MAX(x.cycle_number) FROM billing_cycles x WHERE x.recurring_payment_id = recurring_payments.id)))`
+	const autopayLapse = `GREATEST(autopay_mandates.access_valid_until, (SELECT c.end_at FROM autopay_billing_cycles c WHERE c.autopay_mandate_id = autopay_mandates.id AND c.status IN ('failed_all_attempts', 'cancelled')
+		AND c.cycle_number = (SELECT MAX(x.cycle_number) FROM autopay_billing_cycles x WHERE x.autopay_mandate_id = autopay_mandates.id)))`
 
 	err := r.db.Where(
 		"app_name = ? AND metadata ? 'push_notification_token'",
@@ -184,8 +198,8 @@ func (r *userRepository) FindUsersEligibleForPushNotification(appName string, ne
 			AND NOT EXISTS (SELECT 1 FROM autopay_mandates WHERE autopay_mandates.user_id = users.id AND autopay_mandates.app_name = ? AND autopay_mandates.status = 'active' AND autopay_mandates.deleted_at IS NULL)
 		) OR (
 			(
-				EXISTS (SELECT 1 FROM recurring_payments WHERE recurring_payments.user_id = users.id AND recurring_payments.app_name = ? AND recurring_payments.deleted_at IS NULL AND recurring_payments.status <> 'active' AND recurring_payments.token_id IS NOT NULL AND recurring_payments.access_valid_until IS NOT NULL AND `+oldEnd+` >= ? AND `+oldEnd+` < ?)
-				OR EXISTS (SELECT 1 FROM autopay_mandates WHERE autopay_mandates.user_id = users.id AND autopay_mandates.app_name = ? AND autopay_mandates.deleted_at IS NULL AND autopay_mandates.status <> 'active' AND autopay_mandates.payment_type = 'recurring' AND autopay_mandates.access_valid_until IS NOT NULL AND `+autopayEnd+` >= ? AND `+autopayEnd+` < ?)
+				EXISTS (SELECT 1 FROM recurring_payments WHERE recurring_payments.user_id = users.id AND recurring_payments.app_name = ? AND recurring_payments.deleted_at IS NULL AND recurring_payments.status <> 'active' AND recurring_payments.token_id IS NOT NULL AND recurring_payments.access_valid_until IS NOT NULL AND `+oldLapse+` >= ? AND `+oldLapse+` < ?)
+				OR EXISTS (SELECT 1 FROM autopay_mandates WHERE autopay_mandates.user_id = users.id AND autopay_mandates.app_name = ? AND autopay_mandates.deleted_at IS NULL AND autopay_mandates.status <> 'active' AND autopay_mandates.payment_type = 'recurring' AND autopay_mandates.access_valid_until IS NOT NULL AND `+autopayLapse+` >= ? AND `+autopayLapse+` < ?)
 			)
 			AND NOT EXISTS (SELECT 1 FROM recurring_payments WHERE recurring_payments.user_id = users.id AND recurring_payments.app_name = ? AND recurring_payments.deleted_at IS NULL AND recurring_payments.access_valid_until IS NOT NULL AND `+oldEnd+` >= ?)
 			AND NOT EXISTS (SELECT 1 FROM autopay_mandates WHERE autopay_mandates.user_id = users.id AND autopay_mandates.app_name = ? AND autopay_mandates.deleted_at IS NULL AND autopay_mandates.access_valid_until IS NOT NULL AND `+autopayEnd+` >= ?)
@@ -193,7 +207,7 @@ func (r *userRepository) FindUsersEligibleForPushNotification(appName string, ne
 			AND NOT EXISTS (SELECT 1 FROM autopay_mandates WHERE autopay_mandates.user_id = users.id AND autopay_mandates.app_name = ? AND autopay_mandates.status = 'active' AND autopay_mandates.payment_type = 'recurring' AND autopay_mandates.deleted_at IS NULL)
 		)`,
 		newUserSince, appName, appName, appName,
-		appName, lapsedSince, now, appName, lapsedSince, now, // had a subscription whose access ended in the window ...
+		appName, lapsedSince, now, appName, lapsedSince, now, // had a subscription whose access stopped (the check went false) in the window ...
 		appName, now, appName, now, // ... and has no access now (an end in the future, or at this very moment)
 		appName, appName, // ... and no active mandate
 	).Find(&users).Error

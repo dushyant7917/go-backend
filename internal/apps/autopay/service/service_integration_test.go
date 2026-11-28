@@ -190,6 +190,11 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { // registered first, so it runs last: after the cleanups below that still use the connection
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.Close()
+		}
+	})
 	h := &harness{t: t, db: db, repo: repository.New(db), gw: newFakeGateway()}
 	cfg := &models.PaymentGatewayConfig{Gateway: "test", AppName: "app-" + uuid.NewString(), Environment: "test", IsActive: true, AcceptsNewAutopay: true}
 	if err := db.Create(cfg).Error; err != nil {

@@ -59,6 +59,10 @@ const (
 	// SweeperBatchSize is the most mandates one night's stale-schedule sweeper heals (or tokens it cancels) per run; the rest
 	// wait for the next night, so a bug or an outage can never become a same-night mass debit.
 	SweeperBatchSize = 300
+	// SweeperExamineFactor times the batch size is the most stale candidates one sweeper run looks at (healed, synced or
+	// skipped): a limit on the work, not on the debits (that is SweeperBatchSize), so a run in which every gateway check fails
+	// still ends.
+	SweeperExamineFactor = 3
 	// SweeperSettleTime is how long a cycle must have been closed before the sweeper treats its mandate as stuck (a cycle
 	// closed more recently is a transition in progress).
 	SweeperSettleTime = time.Hour

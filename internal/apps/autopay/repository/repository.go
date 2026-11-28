@@ -39,7 +39,7 @@ type Repository interface {
 	FindRecurringMandatesForNewBillingCycle(configID uuid.UUID, windowStart, windowEnd time.Time) ([]models.AutopayMandate, error)
 	FindRecurringMandatesForRetry(configID uuid.UUID, windowStart, windowEnd time.Time) ([]models.AutopayMandate, error)
 	// Stale-schedule sweeper (see Service.healStaleSchedules): active recurring mandates the notice crons can never pick up.
-	FindStaleRecurringMandates(configID uuid.UUID, windowStart, settledBefore, now time.Time, limit int) ([]models.AutopayMandate, error)
+	FindStaleRecurringMandates(configID uuid.UUID, windowStart, settledBefore, now time.Time, limit int, excluding []uuid.UUID) ([]models.AutopayMandate, error)
 	FindActiveRecurringMandatesPastEnd(configID uuid.UUID, now time.Time, limit int) ([]models.AutopayMandate, error)
 	FindRecurringMandatesAwaitingAuthorization(configID uuid.UUID, createdAfter, createdBefore time.Time) ([]models.AutopayMandate, error)
 	FindMandatesPendingGatewayCancel(configID uuid.UUID) ([]models.AutopayMandate, error)
@@ -201,8 +201,21 @@ func (r *repository) FindRecurringMandatesForNewBillingCycle(configID uuid.UUID,
 //     windowStart.
 //
 // Mandates already flagged for gateway cancellation and mandates past their own end_at are excluded.
-func (r *repository) FindStaleRecurringMandates(configID uuid.UUID, windowStart, settledBefore, now time.Time, limit int) ([]models.AutopayMandate, error) {
+func (r *repository) FindStaleRecurringMandates(configID uuid.UUID, windowStart, settledBefore, now time.Time, limit int, excluding []uuid.UUID) ([]models.AutopayMandate, error) {
 	var ms []models.AutopayMandate
+	args := []interface{}{
+		configID, models.PaymentTypeRecurring, models.MandateStatusActive, now,
+		models.BillingCycleStatusAwaitingPayment, settledBefore, windowStart,
+		models.BillingCycleStatusAwaitingPayment, windowStart,
+	}
+	// the sweeper leaves out what it has already looked at and skipped in this run, so a mandate that cannot be healed does not
+	// use up its page (an empty list is left out of the SQL: NOT IN over an empty list would match nothing)
+	notExcluded := ""
+	if len(excluding) > 0 {
+		notExcluded = "AND m.id NOT IN ?"
+		args = append(args, excluding)
+	}
+	args = append(args, models.BillingCycleStatusAwaitingPayment, limit)
 	err := r.db.Raw(`
 		SELECT m.*
 		  FROM autopay_mandates m
@@ -220,12 +233,9 @@ func (r *repository) FindStaleRecurringMandates(configID uuid.UUID, windowStart,
 		                          WHERE a.billing_cycle_id = lc.id
 		                            AND a.status IN ('awaiting_notification','notification_delivered','debit_submitted')))
 		   )
+		   `+notExcluded+`
 		 ORDER BY CASE WHEN lc.status = ? THEN lc.next_charge_attempt_at ELSE m.next_charge_due_at END ASC NULLS FIRST
-		 LIMIT ?`,
-		configID, models.PaymentTypeRecurring, models.MandateStatusActive, now,
-		models.BillingCycleStatusAwaitingPayment, settledBefore, windowStart,
-		models.BillingCycleStatusAwaitingPayment, windowStart,
-		models.BillingCycleStatusAwaitingPayment, limit,
+		 LIMIT ?`, args...,
 	).Scan(&ms).Error
 	return ms, err
 }

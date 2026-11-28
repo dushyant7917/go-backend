@@ -30,6 +30,11 @@ func scratchDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { // registered first, so it runs last: after the cleanups that still use the connection
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.Close()
+		}
+	})
 	var n int
 	if err := db.Raw(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'recurring_payments' AND column_name = 'access_valid_until'`).Scan(&n).Error; err != nil || n != 1 {
 		t.Skip("the scratch database needs the access_valid_until migration")
@@ -166,7 +171,7 @@ func TestFindStaleRecurringPaymentsSelectsExactlyWhatTheCronsCanNeverPickUp(t *t
 	add("cycle closed a moment ago", rpOpts{cycle: "failed", cycleNum: 2, next: &stale, closedAt: ptr(r.now.Add(-5 * time.Minute))}, true)
 	add("no cycle at all", rpOpts{next: &stale}, true)
 
-	got, err := r.repo.FindStaleRecurringPayments(windowStart, settled, r.now, 100)
+	got, err := r.repo.FindStaleRecurringPayments(windowStart, settled, r.now, 100, nil)
 	must(t, err)
 	for name, id := range map[string]uuid.UUID{"H1 NULL date": h1Null, "H1 stale date": h1Stale, "H3 failed": h3, "H3 skipped": h3Skipped, "H3 cancelled": h3Cancelled, "H2 no retry date": h2, "H2 stale retry date": h2Stale, "trial with a stale first date": trial} {
 		if !contains(got, id) {
@@ -180,7 +185,7 @@ func TestFindStaleRecurringPaymentsSelectsExactlyWhatTheCronsCanNeverPickUp(t *t
 	}
 
 	// oldest first, and bounded
-	limited, err := r.repo.FindStaleRecurringPayments(windowStart, settled, r.now, 2)
+	limited, err := r.repo.FindStaleRecurringPayments(windowStart, settled, r.now, 2, nil)
 	must(t, err)
 	if len(limited) != 2 {
 		t.Fatalf("limit 2 returned %d", len(limited))
@@ -351,7 +356,7 @@ func TestTheStaleQueryLeavesOutPaymentsTheSweeperCannotCheck(t *testing.T) {
 	noCustomer, _ := r.payment(rpOpts{token: true, cycle: "paid", cycleNum: 2, next: &stale})
 	must(t, r.db.Exec(`UPDATE recurring_payments SET razorpay_customer_id = NULL WHERE id = ?`, noCustomer).Error)
 	ok, _ := r.payment(rpOpts{token: true, cycle: "paid", cycleNum: 2, next: &stale})
-	got, err := r.repo.FindStaleRecurringPayments(r.now.Add(-48*time.Hour), r.now.Add(-time.Hour), r.now, 100)
+	got, err := r.repo.FindStaleRecurringPayments(r.now.Add(-48*time.Hour), r.now.Add(-time.Hour), r.now, 100, nil)
 	must(t, err)
 	if contains(got, noCustomer) {
 		t.Error("a payment without a customer id cannot have its token checked: it must not take a slot in the batch")
@@ -411,5 +416,81 @@ func TestEndingAPaymentWritesOnlyItsOwnColumnsAndOnlyWhileLive(t *testing.T) {
 	}
 	if again, _ := r.repo.CloseBillingCycleIfPending(nil, cycle, models.BillingCycleStatusFailed); again {
 		t.Error("a round that is no longer pending must not be closed again")
+	}
+}
+
+// The sweeper pages through the candidates: the ids it has already looked at and skipped are left out, an empty list leaves
+// nothing out (a NOT IN over an empty list would match nothing), and the order stays oldest first.
+func TestTheStaleQueryLeavesOutTheIdsTheSweeperAlreadySkipped(t *testing.T) {
+	r := newRig(t)
+	oldest, newer, newest := r.now.Add(-30*24*time.Hour), r.now.Add(-20*24*time.Hour), r.now.Add(-10*24*time.Hour)
+	a, _ := r.payment(rpOpts{token: true, cycle: "paid", cycleNum: 2, next: &oldest})
+	b, _ := r.payment(rpOpts{token: true, cycle: "paid", cycleNum: 2, next: &newer})
+	c, _ := r.payment(rpOpts{token: true, cycle: "paid", cycleNum: 2, next: &newest})
+	windowStart, settled := r.now.Add(-48*time.Hour), r.now.Add(-time.Hour)
+
+	all, err := r.repo.FindStaleRecurringPayments(windowStart, settled, r.now, 100, []uuid.UUID{})
+	must(t, err)
+	if !contains(all, a) || !contains(all, b) || !contains(all, c) {
+		t.Fatalf("an empty exclusion list must leave nothing out, got %d rows", len(all))
+	}
+	rest, err := r.repo.FindStaleRecurringPayments(windowStart, settled, r.now, 100, []uuid.UUID{a})
+	must(t, err)
+	if contains(rest, a) || !contains(rest, b) || !contains(rest, c) {
+		t.Fatalf("only the excluded id must be left out")
+	}
+	page, err := r.repo.FindStaleRecurringPayments(windowStart, settled, r.now, 1, []uuid.UUID{a})
+	must(t, err)
+	if len(page) != 1 || page[0].ID != b {
+		t.Fatalf("the next page after the skipped oldest row must start with the next oldest one")
+	}
+}
+
+// Marking a payment paused writes only the status and only while it is in one of the given statuses.
+func TestSetRecurringPaymentStatusIfOnlyMovesAPaymentThatIsStillInTheGivenStatus(t *testing.T) {
+	r := newRig(t)
+	access, next := r.now.Add(40*24*time.Hour), r.now.Add(7*24*time.Hour)
+	rp, _ := r.payment(rpOpts{token: true, cycle: "pending", cycleNum: 2, access: &access, next: &next})
+	active := []models.RecurringPaymentStatus{models.RecurringPaymentStatusActive}
+
+	moved, err := r.repo.SetRecurringPaymentStatusIf(rp, active, models.RecurringPaymentStatusPaused)
+	must(t, err)
+	if !moved {
+		t.Fatal("an active payment must be marked paused")
+	}
+	var status string
+	var nextAt, accessAt *time.Time
+	must(t, r.db.Raw(`SELECT status, next_charge_at, access_valid_until FROM recurring_payments WHERE id = ?`, rp).Row().Scan(&status, &nextAt, &accessAt))
+	if status != "paused" || nextAt == nil || accessAt == nil {
+		t.Fatalf("only the status changes: status=%s next=%v access=%v", status, nextAt, accessAt)
+	}
+	if again, _ := r.repo.SetRecurringPaymentStatusIf(rp, active, models.RecurringPaymentStatusPaused); again {
+		t.Error("a payment that is no longer active must not be moved again")
+	}
+}
+
+// The payments whose attempt is due for debit tonight: active, with a token, an open round and a live attempt due by the cutoff.
+func TestTheDebitDueQuerySelectsOnlyActivePaymentsWithALiveAttemptDueByTheCutoff(t *testing.T) {
+	r := newRig(t)
+	due, later := r.now.Add(2*time.Hour), r.now.Add(30*time.Hour)
+	want, _ := r.payment(rpOpts{token: true, cycle: "pending", cycleNum: 2, cycleNext: &due, attempt: "created"})
+	pending, _ := r.payment(rpOpts{token: true, cycle: "pending", cycleNum: 2, cycleNext: &due, attempt: "pending"})
+	notYet, _ := r.payment(rpOpts{token: true, cycle: "pending", cycleNum: 2, cycleNext: &later, attempt: "created"})
+	failedAttempt, _ := r.payment(rpOpts{token: true, cycle: "pending", cycleNum: 2, cycleNext: &due, attempt: "failed"})
+	paused, _ := r.payment(rpOpts{status: "paused", token: true, cycle: "pending", cycleNum: 2, cycleNext: &due, attempt: "created"})
+	noToken, _ := r.payment(rpOpts{cycle: "pending", cycleNum: 2, cycleNext: &due, attempt: "created"})
+	closedCycle, _ := r.payment(rpOpts{token: true, cycle: "paid", cycleNum: 2, cycleNext: &due, attempt: "created"})
+
+	got, err := r.repo.FindActiveRecurringPaymentsWithAttemptDueBefore(r.now.Add(6 * time.Hour))
+	must(t, err)
+	for name, id := range map[string]uuid.UUID{"created": want, "pending": pending} {
+		if !contains(got, id) {
+			t.Errorf("a %s attempt due by the cutoff must be selected", name)
+		}
+	}
+	for name, id := range map[string]uuid.UUID{"due after the cutoff": notYet, "failed attempt": failedAttempt, "paused payment": paused, "no token": noToken, "closed cycle": closedCycle} {
+		if contains(got, id) {
+			t.Errorf("%s must NOT be selected", name)
+		}
 	}
 }

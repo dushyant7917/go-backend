@@ -210,8 +210,15 @@ func (s *Service) sendNotification(ctx context.Context, rg *ResolvedGateway, att
 	case gateway.IsKind(callErr, gateway.ErrorKindAlreadyProcessed):
 		return s.recordNotificationSent(attemptID, &gateway.PreDebitNotificationResult{State: gateway.NotificationPending})
 	case gateway.IsKind(callErr, gateway.ErrorKindRejectedPermanently), gateway.IsKind(callErr, gateway.ErrorKindMandateInvalid):
-		s.events.NotificationSendFailed(m, a.Amount, gatewayCode(callErr))
 		dead := gateway.IsKind(callErr, gateway.ErrorKindMandateInvalid)
+		// A rejection the adapter did not recognise as "the mandate is dead" may still be one: ask the gateway once. If the
+		// mandate is paused / cancelled / expired its state has been applied, and this is not the customer's payment failing, so
+		// the attempt is neither failed nor counted (a paused mandate's notification is re-sent after it resumes).
+		if !dead && s.fetchMandateLive(ctx, rg, m) == mandateNotLive {
+			fmt.Printf("[autopay] notification of %s was rejected (%s) and the mandate is no longer usable at %s: its state was applied, the attempt is not counted\n", a.MerchantPaymentID, gatewayCode(callErr), rg.Config.Gateway)
+			return nil
+		}
+		s.events.NotificationSendFailed(m, a.Amount, gatewayCode(callErr))
 		return s.mutateAttempt(attemptID, func(st State) Effects {
 			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryNotificationFailed, Code: gatewayCode(callErr), Description: callErr.Error(), Counts: true, MandateDead: dead})
 		})
@@ -322,8 +329,21 @@ func (s *Service) afterDebitSubmission(ctx context.Context, rg *ResolvedGateway,
 		return nil // the debit already went through; the webhook / sync settles it
 
 	case gateway.IsKind(callErr, gateway.ErrorKindRejectedPermanently), gateway.IsKind(callErr, gateway.ErrorKindMandateInvalid):
-		s.events.DebitSubmitFailed(m, a.Amount, code)
 		dead := gateway.IsKind(callErr, gateway.ErrorKindMandateInvalid)
+		// A rejection the adapter did not recognise as "the mandate is dead" may still be one: ask the gateway once. If the mandate
+		// is paused / cancelled / expired its state has been applied, and the debit was refused for a reason that is not the
+		// customer's payment failing, so the claim is released instead of counting a failed attempt toward the ladder.
+		if !dead && s.fetchMandateLive(ctx, rg, m) == mandateNotLive {
+			fmt.Printf("[autopay] debit of %s was rejected (%s) and the mandate is no longer usable at %s: its state was applied, the attempt is not counted\n", a.MerchantPaymentID, code, rg.Config.Gateway)
+			return s.mutateAttempt(a.ID, func(st State) Effects {
+				if st.Attempt.Status != models.ChargeAttemptStatusDebitSubmitted {
+					return Effects{Ignored: "stale"}
+				}
+				releaseDebitClaim(st.Attempt)
+				return Effects{Changed: true}
+			})
+		}
+		s.events.DebitSubmitFailed(m, a.Amount, code)
 		return s.mutateAttempt(a.ID, func(st State) Effects {
 			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryRejectedPermanently, Code: code, Description: callErr.Error(), Counts: true, MandateDead: dead})
 		})
@@ -393,9 +413,7 @@ func (s *Service) temporaryRejection(st State, code, description string) Effects
 	if a.DebitTemporaryRejectionCount >= maxTemporaryRejectionsPerChargeAttempt {
 		return s.engine.OnChargeFailed(st, permanentFailure(code, description))
 	}
-	if a.Status == models.ChargeAttemptStatusDebitSubmitted {
-		a.Status = models.ChargeAttemptStatusNotificationDelivered
-	}
+	releaseDebitClaim(a)
 	return Effects{Changed: true}
 }
 
@@ -407,32 +425,66 @@ func (s *Service) gatewayUnavailable(st State, code, description string) Effects
 	if a.DebitGatewayUnavailableRetryCount >= maxGatewayUnavailableRetriesPerChargeAttempt {
 		return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryGatewayUnavailable, Code: code, Description: description, Counts: false})
 	}
-	if a.Status == models.ChargeAttemptStatusDebitSubmitted {
-		a.Status = models.ChargeAttemptStatusNotificationDelivered
-	}
+	releaseDebitClaim(a)
 	return Effects{Changed: true}
 }
 
 // ensureMandateLive re-fetches the mandate state before a notification or a debit for gateways that do not push
-// pause/cancel events. It returns false (skip tonight) when the mandate is not active or cannot be checked.
+// pause/cancel events. It returns false (skip tonight) when the mandate is not active or cannot be checked. For the gateways
+// that do push them it trusts the local status: the nightly refresh (refreshMandateStatuses) and the unrecognised-rejection
+// fallback (sendNotification, afterDebitSubmission) cover a push we missed.
 func (s *Service) ensureMandateLive(ctx context.Context, rg *ResolvedGateway, m *models.AutopayMandate) bool {
 	if rg.Gateway.Capabilities().PushesMandateStatusWebhooks || m.GatewayMandateID == nil {
 		return m.Status == models.MandateStatusActive
 	}
+	return s.fetchMandateLive(ctx, rg, m) == mandateLive
+}
+
+// mandateCheck is the outcome of fetchMandateLive.
+type mandateCheck int
+
+const (
+	// mandateUnknown: the gateway could not be asked, or reported a state we do not act on. Nothing was changed.
+	mandateUnknown mandateCheck = iota
+	// mandateLive: the gateway says the mandate is active.
+	mandateLive
+	// mandateNotLive: the gateway says the mandate is not usable (paused, cancelled, expired, ...) and that state has been
+	// applied locally.
+	mandateNotLive
+)
+
+// fetchMandateLive asks the gateway for the mandate's real state, whatever the gateway's capabilities, and applies a state that
+// stops billing. It is the one place the live check is made: ensureMandateLive (gateways without status webhooks), the
+// sweeper (a stale mandate may just be a push we missed), the nightly refresh and the unrecognised-rejection fallback.
+func (s *Service) fetchMandateLive(ctx context.Context, rg *ResolvedGateway, m *models.AutopayMandate) mandateCheck {
 	st, err := Call(ctx, s.policyFor(rg, cronClass), func(ctx context.Context) (*gateway.MandateStatus, error) {
 		return rg.Gateway.FetchMandateStatus(ctx, mandateRef(m))
 	})
 	if err != nil {
 		fmt.Printf("[autopay] cannot check mandate %s with %s, skipping tonight: %v\n", m.ID, rg.Config.Gateway, err)
-		return false
+		return mandateUnknown
 	}
-	if st.State == gateway.MandateActive {
-		return true
+	switch st.State {
+	case gateway.MandateActive:
+		return mandateLive
+	case gateway.MandatePaused, gateway.MandateCancelled, gateway.MandateExpired:
+		if err := s.applyMandateState(m.ID, st.State); err != nil {
+			fmt.Printf("[autopay] cannot apply mandate state %s to %s: %v\n", st.State, m.ID, err)
+			return mandateUnknown
+		}
+		return mandateNotLive
+	default: // awaiting authorization, or a state we do not know: nothing to apply to an active mandate
+		fmt.Printf("[autopay] mandate %s: %s reports state %q, not acting on it\n", m.ID, rg.Config.Gateway, st.State)
+		return mandateUnknown
 	}
-	if err := s.applyMandateState(m.ID, st.State); err != nil {
-		fmt.Printf("[autopay] cannot apply mandate state %s to %s: %v\n", st.State, m.ID, err)
+}
+
+// releaseDebitClaim gives an attempt whose debit was claimed but did not go through for a reason that is not the customer's back
+// to the next debit run.
+func releaseDebitClaim(a *models.AutopayChargeAttempt) {
+	if a.Status == models.ChargeAttemptStatusDebitSubmitted {
+		a.Status = models.ChargeAttemptStatusNotificationDelivered
 	}
-	return false
 }
 
 // ==================== Applying fetched state ====================
@@ -553,6 +605,9 @@ func (s *Service) SyncFromGateway(ctx context.Context) error {
 
 		// 6. webhook events that were stored but never finished
 		replayErr := s.reprocessWebhookEvents(ctx, rg)
+
+		// 6a. the real status of the mandates this night's crons are about to notify or debit (see refreshMandateStatuses)
+		s.refreshMandateStatuses(ctx, rg)
 
 		// 6b. mandates the notice crons can never pick up (a date that is empty or older than their look-back window) are put
 		// back on schedule, after steps 1-6 have applied everything we had missed (see sweeper.go)

@@ -153,3 +153,52 @@ func firstChargeRunAtOrAfter(t time.Time) time.Time {
 	}
 	panic("unreachable")
 }
+
+// The nightly status refresh must cover every debit of the night: from a first sync / reconcile run (autopay 19:15, old stack 19:25
+// UTC) up to the last Charge run, the old stack's second one included (it runs OldStackRunDelay after the autopay one); from the
+// second run (23:40 / 23:50) still up to it, and never into the next night's debits.
+func TestDebitCutoffCoversTonightsLastChargeRun(t *testing.T) {
+	last := utc(10, SecondChargeRunHour, SecondChargeRunMinute).Add(OldStackRunDelay)
+	for _, now := range []time.Time{utc(10, 19, 15), utc(10, 19, 25), utc(10, 23, 40), utc(10, 23, 50)} {
+		if got := DebitCutoff(now); !got.Equal(last) {
+			t.Errorf("DebitCutoff(%v) = %v, want %v", now, got, last)
+		}
+	}
+	if got := DebitCutoff(utc(10, 0, 5)); !got.Equal(last) { // after midnight UTC it is still tonight's, i.e. the same date's
+		t.Errorf("DebitCutoff after midnight = %v, want %v", got, last)
+	}
+	if got := DebitCutoff(utc(11, 0, 20)); !got.Equal(utc(11, SecondChargeRunHour, SecondChargeRunMinute).Add(OldStackRunDelay)) {
+		t.Errorf("DebitCutoff after the night's last run = %v", got)
+	}
+	// every Charge run of the night is inside it
+	for _, run := range chargeRuns {
+		if at := utc(10, 0, 0).Add(run).Add(OldStackRunDelay); at.After(last) {
+			t.Errorf("a Charge run at %v (old stack) is past the cutoff %v", at, last)
+		}
+	}
+}
+
+func TestNoticesPendingTonight(t *testing.T) {
+	cases := []struct {
+		now  time.Time
+		want bool
+	}{
+		{utc(10, 19, 15), true},  // autopay sync, first run: the notice crons are still to come
+		{utc(10, 19, 25), true},  // old reconcile, first run
+		{utc(10, 21, 59), true},  // a first run that started late is still in time: the first Charge run is the edge
+		{utc(10, 22, 0), false},  // the first Charge run has started: Bounds has moved on to the next night
+		{utc(10, 23, 40), false}, // second runs: the notices of the night are done
+		{utc(10, 23, 50), false},
+		{utc(10, 3, 0), true}, // a manual run earlier the same day
+	}
+	for _, c := range cases {
+		if got := NoticesPendingTonight(c.now); got != c.want {
+			t.Errorf("NoticesPendingTonight(%v) = %v, want %v", c.now, got, c.want)
+		}
+		// it is exactly "Bounds(now) is still tonight's window": the same one a notice cron at 19:45 would use
+		sameNight := NextChargeRun(c.now).Day() == c.now.Day()
+		if sameNight != c.want {
+			t.Errorf("at %v NextChargeRun is on the same day = %v but NoticesPendingTonight = %v", c.now, sameNight, c.want)
+		}
+	}
+}

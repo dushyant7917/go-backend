@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"go-backend/internal/apps/autopay/gateway"
@@ -11,6 +10,8 @@ import (
 	"go-backend/internal/common/billingwindow"
 	"go-backend/internal/common/parallel"
 	"go-backend/internal/common/rollingbilling"
+
+	"github.com/google/uuid"
 )
 
 // The stale-schedule sweeper is the safety net under the notice crons. They only select a mandate whose next date lies in
@@ -25,11 +26,13 @@ import (
 //	H3  latest cycle failed/skipped/cancelled on a still ACTIVE mandate     -> next_charge_due_at = now (a fresh round starts)
 //
 // Before touching a mandate it refreshes the real state from the gateway (a stale date can simply mean a missed webhook,
-// and charging again would double-charge): the mandate itself (ensureMandateLive: a cancelled / paused / expired mandate is
-// applied locally and NOT healed) and, for H2/H3, the cycle's latest attempt (a debit that actually succeeded settles the
-// cycle instead). A gateway error skips the mandate for the night. It is bounded (staleScheduleBatch per config per night,
-// oldest first, the rest wait and Sentry is told the backlog) so that a bug or an outage can never become a same-night mass
-// debit. Mandates past their own end_at are expired, not rescheduled.
+// and charging again would double-charge): the mandate itself (fetchMandateLive, always, even for a gateway that pushes its
+// status: a cancelled / paused / expired mandate is applied locally and NOT healed) and, for H2/H3, the cycle's latest attempt (a
+// debit that actually succeeded settles the cycle instead). A gateway error skips the mandate for the night and is reported. The
+// cap (staleScheduleBatch per config per night, oldest first, the rest wait and Sentry is told the backlog) is on mandates
+// HEALED, because healing is what creates debits: a bug or an outage can never become a same-night mass debit, while checking
+// status is not limited and rows that cannot be healed never use up its slots (rollingbilling.Sweep). Mandates past their own
+// end_at are expired, not rescheduled.
 // staleScheduleBatch is the most mandates healed per gateway config per run (a variable so tests can lower it).
 var staleScheduleBatch = rollingbilling.SweeperBatchSize
 
@@ -59,62 +62,46 @@ func (s *Service) healStaleSchedules(ctx context.Context, rg *ResolvedGateway) {
 		fmt.Printf("[%s] expired %d active mandates past their end_at\n", name, len(past))
 	}
 
-	cands, err := s.repo.FindStaleRecurringMandates(cfgID, windowStart, now.Add(-closedCycleSettleTime), now, staleScheduleBatch+1)
+	settledBefore := now.Add(-closedCycleSettleTime)
+	rep, err := rollingbilling.Sweep(staleScheduleBatch,
+		func(limit int, excluding []uuid.UUID) ([]models.AutopayMandate, error) {
+			return s.repo.FindStaleRecurringMandates(cfgID, windowStart, settledBefore, now, limit, excluding)
+		},
+		func(m models.AutopayMandate) uuid.UUID { return m.ID },
+		func(m models.AutopayMandate) (rollingbilling.StaleKind, rollingbilling.SweepOutcome) {
+			return s.healStaleSchedule(ctx, rg, m, windowStart)
+		},
+		name)
 	if err != nil {
 		fmt.Printf("[%s] cannot list stale mandates: %v\n", name, err)
-		return
 	}
-	backlog := false
-	if len(cands) > staleScheduleBatch {
-		cands, backlog = cands[:staleScheduleBatch], true
-	}
-	if len(cands) == 0 {
-		return
-	}
-
-	var mu sync.Mutex
-	healed := map[rollingbilling.StaleKind]int{}
-	var skipped int
-	parallel.ForEach(cands, func(m models.AutopayMandate) error {
-		kind, ok := s.healStaleSchedule(ctx, rg, m, windowStart)
-		mu.Lock()
-		defer mu.Unlock()
-		if ok {
-			healed[kind]++
-		} else {
-			skipped++
-		}
-		return nil
-	}, name)
-
-	total, summary := rollingbilling.SummarizeHealed(healed)
-	if total > 0 || backlog {
-		msg := fmt.Sprintf("%s sweeper: put %d stale mandates back on schedule (%s), %d skipped (settled or gateway state not usable)", rg.Config.Gateway, total, summary, skipped)
-		if backlog {
-			msg += fmt.Sprintf("; MORE THAN %d are stale, the rest wait for the next run", staleScheduleBatch)
-		}
-		alert(msg)
+	if rep.NeedsAlert() {
+		alert(rep.Message(string(rg.Config.Gateway), staleScheduleBatch))
 	}
 }
 
-// healStaleSchedule heals one mandate. It returns what was wrong and whether the schedule was changed.
-func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m models.AutopayMandate, windowStart time.Time) (rollingbilling.StaleKind, bool) {
+// healStaleSchedule heals one mandate. It returns what was wrong and what the sweeper did (see rollingbilling.SweepOutcome).
+func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m models.AutopayMandate, windowStart time.Time) (rollingbilling.StaleKind, rollingbilling.SweepOutcome) {
 	name := "autopay_sweeper"
 	latest, err := s.repo.FindLatestBillingCycle(m.ID)
 	if err != nil || latest == nil {
-		return "", false
+		return "", rollingbilling.SweepSkipped
 	}
 
-	// 1. the mandate itself: a cancelled / paused / expired mandate is applied locally and not healed
-	if !s.ensureMandateLive(ctx, rg, &m) {
-		return "", false
+	// 1. the mandate itself, always asked of the gateway (a stale date can simply be a push we missed, even for a gateway that
+	// pushes its status): a paused / cancelled / expired mandate is applied locally and not healed; one we cannot check is skipped
+	switch s.fetchMandateLive(ctx, rg, &m) {
+	case mandateNotLive:
+		return "", rollingbilling.SweepSynced
+	case mandateUnknown:
+		return "", rollingbilling.SweepSkipped
 	}
 
 	// 2. an open or failed round: the gateway may know a debit we missed
 	if latest.CycleNumber >= 1 && latest.Status != models.BillingCycleStatusPaid {
 		attempts, err := s.repo.FindChargeAttempts(latest.ID)
 		if err != nil {
-			return "", false
+			return "", rollingbilling.SweepSkipped
 		}
 		if len(attempts) > 0 {
 			last := attempts[len(attempts)-1]
@@ -123,15 +110,20 @@ func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m 
 			})
 			if err != nil {
 				fmt.Printf("[%s] cannot check attempt %s with %s, skipping tonight: %v\n", name, last.MerchantPaymentID, rg.Config.Gateway, err)
-				return "", false
+				return "", rollingbilling.SweepSkipped
 			}
 			if st.DebitExists && st.Debit == gateway.PaymentPending {
-				return "", false // still with the bank: not stale
+				return "", rollingbilling.SweepMovedOn // still with the bank: not stale
 			}
 			if st.DebitExists {
 				if err := s.applyChargeStatus(last.ID, st); err != nil {
 					fmt.Printf("[%s] cannot apply the gateway's view of attempt %s: %v\n", name, last.MerchantPaymentID, err)
-					return "", false
+					return "", rollingbilling.SweepSkipped
+				}
+				// a debit we had missed is now recorded (the round settles or moves on) instead of being charged again; a status
+				// we already knew changes nothing, and the mandate is healed below if it is still stale
+				if fresh, err := s.repo.FindChargeAttemptByID(last.ID); err == nil && fresh.Status != last.Status {
+					return "", rollingbilling.SweepSynced
 				}
 			}
 		}
@@ -168,7 +160,10 @@ func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m 
 	})
 	if err != nil {
 		fmt.Printf("[%s] cannot heal mandate %s: %v\n", name, m.ID, err)
-		return "", false
+		return "", rollingbilling.SweepSkipped
 	}
-	return kind, changed
+	if !changed { // no longer stale by the time we got the row lock: a webhook or cron moved it
+		return "", rollingbilling.SweepMovedOn
+	}
+	return kind, rollingbilling.SweepHealed
 }

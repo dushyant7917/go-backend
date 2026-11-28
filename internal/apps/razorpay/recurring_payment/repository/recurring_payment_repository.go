@@ -32,14 +32,18 @@ type RecurringPaymentRepository interface {
 	UpdateRecurringPayment(tx *gorm.DB, rp *models.RecurringPayment) error
 
 	// Stale-schedule sweeper and token cancellation (see the service's sweeper.go)
-	FindStaleRecurringPayments(windowStart, settledBefore, now time.Time, limit int) ([]models.RecurringPayment, error)
+	FindStaleRecurringPayments(windowStart, settledBefore, now time.Time, limit int, excluding []uuid.UUID) ([]models.RecurringPayment, error)
 	FindActiveRecurringPaymentsPastEnd(now time.Time, limit int) ([]models.RecurringPayment, error)
 	SetNextChargeAtIfStale(id uuid.UUID, next, windowStart time.Time) (bool, error)
 	SetCycleNextAttemptAtIfStale(cycleID uuid.UUID, next, windowStart time.Time) (bool, error)
 	EndRecurringPaymentIfLive(tx *gorm.DB, id uuid.UUID, status models.RecurringPaymentStatus) (bool, error)
+	SetRecurringPaymentStatusIf(id uuid.UUID, from []models.RecurringPaymentStatus, to models.RecurringPaymentStatus) (bool, error)
 	CloseBillingCycleIfPending(tx *gorm.DB, cycleID uuid.UUID, status models.BillingCycleStatus) (bool, error)
 	FindRecurringPaymentsPendingTokenCancel(limit int) ([]models.RecurringPayment, error)
 	ClearGatewayCancelPending(id uuid.UUID) error
+
+	// Nightly token-status refresh: the active payments whose attempt is due for debit tonight
+	FindActiveRecurringPaymentsWithAttemptDueBefore(cutoff time.Time) ([]models.RecurringPayment, error)
 
 	// BillingCycle operations
 	CreateBillingCycle(tx *gorm.DB, bc *models.BillingCycle) error
@@ -318,8 +322,22 @@ func (r *recurringPaymentRepository) FindLatestBillingCycleByRecurringPayment(re
 //     or older than windowStart.
 //
 // Payments flagged for token cancellation, past their own end_at, or without a token (one-time payments) are excluded.
-func (r *recurringPaymentRepository) FindStaleRecurringPayments(windowStart, settledBefore, now time.Time, limit int) ([]models.RecurringPayment, error) {
+func (r *recurringPaymentRepository) FindStaleRecurringPayments(windowStart, settledBefore, now time.Time, limit int, excluding []uuid.UUID) ([]models.RecurringPayment, error) {
 	var rps []models.RecurringPayment
+	args := []interface{}{
+		models.RecurringPaymentStatusActive, now,
+		models.BillingCycleStatusPending, settledBefore, windowStart,
+		models.BillingCycleStatusPending, windowStart,
+		models.PaymentAttemptStatusCreated, models.PaymentAttemptStatusPending,
+	}
+	// the sweeper leaves out what it has already looked at and skipped in this run, so a row that cannot be healed does not
+	// use up its page (an empty list is left out of the SQL: NOT IN over an empty list would match nothing)
+	notExcluded := ""
+	if len(excluding) > 0 {
+		notExcluded = "AND rp.id NOT IN ?"
+		args = append(args, excluding)
+	}
+	args = append(args, models.BillingCycleStatusPending, limit)
 	err := r.db.Raw(`
 		SELECT rp.*
 		  FROM recurring_payments rp
@@ -336,13 +354,9 @@ func (r *recurringPaymentRepository) FindStaleRecurringPayments(windowStart, set
 		         AND NOT EXISTS (SELECT 1 FROM payment_attempts pa
 		                          WHERE pa.billing_cycle_id = lc.id AND pa.status IN (?, ?)))
 		   )
+		   `+notExcluded+`
 		 ORDER BY CASE WHEN lc.status = ? THEN lc.next_attempt_at ELSE rp.next_charge_at END ASC NULLS FIRST
-		 LIMIT ?`,
-		models.RecurringPaymentStatusActive, now,
-		models.BillingCycleStatusPending, settledBefore, windowStart,
-		models.BillingCycleStatusPending, windowStart,
-		models.PaymentAttemptStatusCreated, models.PaymentAttemptStatusPending,
-		models.BillingCycleStatusPending, limit,
+		 LIMIT ?`, args...,
 	).Scan(&rps).Error
 	return rps, err
 }
@@ -385,6 +399,37 @@ func (r *recurringPaymentRepository) EndRecurringPaymentIfLive(tx *gorm.DB, id u
 		Where("id = ? AND status IN ?", id, []models.RecurringPaymentStatus{models.RecurringPaymentStatusActive, models.RecurringPaymentStatusPaused, models.RecurringPaymentStatusCreated}).
 		Updates(map[string]interface{}{"status": status, "next_charge_at": nil})
 	return res.RowsAffected > 0, res.Error
+}
+
+// SetRecurringPaymentStatusIf changes ONLY the status of a payment that is still in one of the from statuses (atomic: a
+// webhook or cron that moved it first wins). The token-status refresh holds its copy of the payment across slow Razorpay
+// calls, so a full save of that copy could undo a payment that was recorded meanwhile. Reports whether it changed the row.
+func (r *recurringPaymentRepository) SetRecurringPaymentStatusIf(id uuid.UUID, from []models.RecurringPaymentStatus, to models.RecurringPaymentStatus) (bool, error) {
+	res := r.db.Model(&models.RecurringPayment{}).Where("id = ? AND status IN ?", id, from).Update("status", to)
+	return res.RowsAffected > 0, res.Error
+}
+
+// FindActiveRecurringPaymentsWithAttemptDueBefore returns the active payments (with a token) that have a pre-debit-notified
+// attempt (created / pending) in an open round whose debit is due by cutoff: the payments tonight's charge runs will debit.
+func (r *recurringPaymentRepository) FindActiveRecurringPaymentsWithAttemptDueBefore(cutoff time.Time) ([]models.RecurringPayment, error) {
+	var rps []models.RecurringPayment
+	err := r.db.Raw(`
+		SELECT rp.*
+		  FROM recurring_payments rp
+		 WHERE rp.deleted_at IS NULL
+		   AND rp.status = ?
+		   AND rp.token_id IS NOT NULL
+		   AND rp.razorpay_customer_id IS NOT NULL
+		   AND rp.id IN (SELECT bc.recurring_payment_id
+		                   FROM billing_cycles bc
+		                   JOIN payment_attempts pa ON pa.billing_cycle_id = bc.id
+		                  WHERE bc.status = ?
+		                    AND bc.next_attempt_at IS NOT NULL AND bc.next_attempt_at <= ?
+		                    AND pa.status IN (?, ?))`,
+		models.RecurringPaymentStatusActive, models.BillingCycleStatusPending, cutoff,
+		models.PaymentAttemptStatusCreated, models.PaymentAttemptStatusPending,
+	).Scan(&rps).Error
+	return rps, err
 }
 
 // CloseBillingCycleIfPending closes an open round (status, no retry date, end_at) only while it is still pending.

@@ -85,6 +85,32 @@ func NextChargeRun(now time.Time) time.Time {
 	return run
 }
 
+// OldStackRunDelay is how much later the old Razorpay crons run than their autopay counterparts (see the package comment).
+const OldStackRunDelay = 10 * time.Minute
+
+// DebitCutoff returns the latest scheduled time of a debit that tonight's Charge runs (both of them, and the old Razorpay
+// ones, which run OldStackRunDelay later) still pick up, seen from the sync / reconcile run at now. The nightly status refresh
+// uses it to cover every debit of the night, not only the ones already due at the moment it runs.
+func DebitCutoff(now time.Time) time.Time {
+	now = now.UTC()
+	end := time.Date(now.Year(), now.Month(), now.Day(), SecondChargeRunHour, SecondChargeRunMinute, 0, 0, time.UTC).Add(OldStackRunDelay)
+	if end.Before(now) {
+		end = end.Add(Period)
+	}
+	return end
+}
+
+// NoticesPendingTonight reports whether Bounds(now) is still tonight's notice window, i.e. whether tonight's notice crons (Cron A
+// and B, and the old Razorpay ones, which run OldStackRunDelay later) have not necessarily run yet, seen from a sync / reconcile
+// run at now. That holds until the night's first Charge run: from then on Bounds has moved on to the next night's window, which is
+// not this night's work. The nightly status refresh only looks at the rows the notice crons will process while this is true. (The
+// first Charge run, not the notice crons' own start, is the edge on purpose: a first sync / reconcile run that starts late is
+// still in time.)
+func NoticesPendingTonight(now time.Time) bool {
+	now = now.UTC()
+	return now.Before(time.Date(now.Year(), now.Month(), now.Day(), ChargeRunHour, ChargeRunMinute, 0, 0, time.UTC))
+}
+
 // Bounds returns the earliest and latest charge times that a cron run at now should send notices for.
 // The latest is the charge time that falls before tomorrow night's first Charge run, which is when a notice sent
 // now is debited. The earliest reaches CatchUp back from tonight's run, so a missed night is recovered.
