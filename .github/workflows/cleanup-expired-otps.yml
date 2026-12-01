@@ -2,7 +2,7 @@ name: Cleanup Expired OTPs
 
 on:
   # Triggered externally on schedule via cron-job.org (see CRON_SCHEDULE.md).
-  # Cron-job.org schedule: "30 2 * * 4" (8:00 AM IST, weekly Thursday)
+  # Cron-job.org schedule: "35 18 * * *" (12:05 AM IST, daily)
   workflow_dispatch:
 
 concurrency:

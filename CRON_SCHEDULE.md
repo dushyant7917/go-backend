@@ -12,12 +12,13 @@ Workflows live in [.github/workflows/](.github/workflows/). All can also be run 
 > it anywhere in this repo.
 
 > Times shown in **IST** (UTC+5:30). GitHub Actions cron is in **UTC**.
-> Last updated: 2026-12-01 (Cleanup Expired OTPs added, weekly Thursday 8:00 AM IST; earlier, 2026-11-27: rolling billing: both runs of the nightly sync (autopay: 12:45 and 5:10 AM) and of Reconcile Payments (old stack: 12:55 and 5:20 AM) also run the stale-schedule sweeper (what it heals at the second run is noticed the following night), Reconcile Payments also cancels Razorpay tokens of payments we expired; no schedule changes; earlier, 2026-11-17: old Razorpay payment jobs moved to 10 minutes after their autopay counterparts: Reconcile 12:55 and 5:20 AM, Retry 1:20, Process 1:25, Charge 3:40 and 5:30 AM IST; autopay webhook-event cleanup moved from weekly Thursday 8:00 AM to daily 12:10 AM; second Charge run moved from 3:45 AM to 5:20 AM IST, 1h50m after the first, because PhonePe wants at least 1.5h between retries of the same debit; a second Autopay Sync From Gateway run added at 5:10 AM so the 5:20 run sees fresh gateway state; earlier, 2026-11-12: unified autopay crons added beside the old Razorpay ones, same times; the per-gateway Cashfree/PhonePe jobs were never deployed and are removed; weekly autopay webhook-event cleanup; earlier, 2026-11-11: payment jobs moved: notices 1:10 AM (retry) and 1:15 AM (process new), charges 3:30/3:45 AM, with a notice window tied to the Charge runs; earlier, 2026-11-07: the four PhonePe recurring-payment jobs added on the same schedule as their Razorpay and Cashfree counterparts; earlier, 2026-11-06: payment jobs corrected to their real once-a-day schedule and the four Cashfree jobs added)
+> Last updated: 2026-12-01 (Cleanup Expired OTPs added, daily 12:05 AM IST; earlier, 2026-11-27: rolling billing: both runs of the nightly sync (autopay: 12:45 and 5:10 AM) and of Reconcile Payments (old stack: 12:55 and 5:20 AM) also run the stale-schedule sweeper (what it heals at the second run is noticed the following night), Reconcile Payments also cancels Razorpay tokens of payments we expired; no schedule changes; earlier, 2026-11-17: old Razorpay payment jobs moved to 10 minutes after their autopay counterparts: Reconcile 12:55 and 5:20 AM, Retry 1:20, Process 1:25, Charge 3:40 and 5:30 AM IST; autopay webhook-event cleanup moved from weekly Thursday 8:00 AM to daily 12:10 AM; second Charge run moved from 3:45 AM to 5:20 AM IST, 1h50m after the first, because PhonePe wants at least 1.5h between retries of the same debit; a second Autopay Sync From Gateway run added at 5:10 AM so the 5:20 run sees fresh gateway state; earlier, 2026-11-12: unified autopay crons added beside the old Razorpay ones, same times; the per-gateway Cashfree/PhonePe jobs were never deployed and are removed; weekly autopay webhook-event cleanup; earlier, 2026-11-11: payment jobs moved: notices 1:10 AM (retry) and 1:15 AM (process new), charges 3:30/3:45 AM, with a notice window tied to the Charge runs; earlier, 2026-11-07: the four PhonePe recurring-payment jobs added on the same schedule as their Razorpay and Cashfree counterparts; earlier, 2026-11-06: payment jobs corrected to their real once-a-day schedule and the four Cashfree jobs added)
 
 ## Daily Timeline (IST)
 
 | IST Time | Job | Frequency | Workflow |
 |---|---|---|---|
+| 12:05 AM | Cleanup Expired OTPs | Daily | [cleanup-expired-otps.yml](.github/workflows/cleanup-expired-otps.yml) |
 | 12:10 AM | Cleanup Old Autopay Webhook Events | Daily | [cleanup-old-autopay-webhook-events.yml](.github/workflows/cleanup-old-autopay-webhook-events.yml) |
 | 12:45 AM | Autopay Sync From Gateway | 2x Daily | [autopay-sync-from-gateway.yml](.github/workflows/autopay-sync-from-gateway.yml) |
 | 12:55 AM | Reconcile Payments | 2x Daily | [reconcile-payments.yml](.github/workflows/reconcile-payments.yml) |
@@ -36,7 +37,6 @@ Workflows live in [.github/workflows/](.github/workflows/). All can also be run 
 | 8:00 AM | Cleanup Old Posters | Weekly (Mon) | [cleanup-old-posters.yml](.github/workflows/cleanup-old-posters.yml) |
 | 8:00 AM | Cleanup Orphan Profile Pictures | Weekly (Tue) | [cleanup-orphan-profile-pictures.yml](.github/workflows/cleanup-orphan-profile-pictures.yml) |
 | 8:00 AM | Cleanup Triggered Meta Events | Weekly (Wed) | [cleanup-triggered-meta-events.yml](.github/workflows/cleanup-triggered-meta-events.yml) |
-| 8:00 AM | Cleanup Expired OTPs | Weekly (Thu) | [cleanup-expired-otps.yml](.github/workflows/cleanup-expired-otps.yml) |
 | 9:00 AM | Parse News → Generate News Media | Daily | [parse-news.yml](.github/workflows/parse-news.yml) |
 | 2:30 PM | Parse News → Generate News Media | Daily | [parse-news.yml](.github/workflows/parse-news.yml) |
 | 4:00 PM | Send Subscription Activity Report | Daily | [send-subscription-activity-report.yml](.github/workflows/send-subscription-activity-report.yml) |
@@ -93,6 +93,7 @@ Cron expressions (UTC):
 | Job | Cron (UTC) | IST |
 |---|---|---|
 | Cleanup Old News | `30 17 * * *` | 11:00 PM |
+| Cleanup Expired OTPs | `35 18 * * *` | 12:05 AM |
 | Send DailyStory Push Notification | `30 1 * * *` | 7:00 AM |
 | Send Subscription Activity Report | `30 10 * * *` | 4:00 PM |
 

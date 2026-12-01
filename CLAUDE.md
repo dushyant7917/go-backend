@@ -99,7 +99,7 @@ Each cron job is a standalone Go binary in `cron-jobs/<job_name>/main.go`. They 
 - `autopay_notify_new_cycles` — unified autopay (1:15 AM IST): next billing cycle inside the notification window + its pre-debit notification
 - `autopay_debit_notified_attempts` — unified autopay (3:30 and 5:20 AM IST): debit attempts whose notification is delivered and ≥26h old and whose cycle is due
 - `cleanup_old_autopay_webhook_events` — daily (12:10 AM IST): delete processed/ignored `autopay_webhook_events` older than 30 days; alerts on unfinished ones older than a day
-- `cleanup_expired_otps` — weekly (Thu 8:00 AM IST): delete `phone_otp` / `email_otp` rows whose `expires_at` is more than 1 day past (arg `days`); never filter by `created_at`, the OTP upsert does not refresh it
+- `cleanup_expired_otps` — daily (12:05 AM IST): delete `phone_otp` / `email_otp` rows whose `expires_at` is more than 1 day past (arg `days`); never filter by `created_at`, the OTP upsert does not refresh it
 - `cleanup_old_news` — delete old news records from DB
 - `cleanup_old_posters` — delete old poster records and files
 - `cleanup_triggered_meta_events` — delete already-triggered Meta pixel events
