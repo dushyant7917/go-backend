@@ -36,6 +36,25 @@ const (
 	// may still be live: the nightly run cancels it at the gateway and clears the flag. Used by both billing stacks.
 	GatewayCancelPendingKey = "gateway_cancel_pending"
 
+	// GatewayCancelFirstTriedKey is the metadata key (RFC3339) of when the nightly run first tried to cancel a flagged mandate and
+	// could not confirm it dead; it is removed together with the flag.
+	GatewayCancelFirstTriedKey = "gateway_cancel_first_tried_at"
+	// GatewayCancelLastTriedKey is the metadata key (RFC3339) of the latest such try. The old stack takes the flagged tokens least
+	// recently tried first, so ones that stay flagged cannot crowd newly retired ones out of a run.
+	GatewayCancelLastTriedKey = "gateway_cancel_last_tried_at"
+	// CancelStaleAfter is how long after that first try a mandate that is still not confirmed cancelled is reported to a person.
+	CancelStaleAfter = 48 * time.Hour
+
+	// SweeperMarkKey is the metadata key under which the stale-schedule sweeper remembers what it last rescheduled (see HealMark).
+	SweeperMarkKey = "sweeper_healed"
+	// SweeperMaxHealsWithoutProgress is how many times the sweeper reschedules a row that then produces nothing (no new billing
+	// cycle, no new attempt) before it stops and only reports it: something about that row makes its billing fail every time.
+	SweeperMaxHealsWithoutProgress = 3
+	// SweeperHealMemory is how long those reschedules are remembered, counted from the last one. After it the row gets another
+	// SweeperMaxHealsWithoutProgress tries: a row that failed only because of an outage (a cron, the gateway or a config down for
+	// a week) must come back by itself, while one that is really broken is retried a few times a fortnight and reported.
+	SweeperHealMemory = 14 * 24 * time.Hour
+
 	// MaxUncountedAttemptsPerRound bounds the attempts of one round that may be written off as the gateway's fault (the old
 	// Razorpay stack: a Razorpay / network error on the charge call). After this many the next failure counts like any other, so
 	// an error that is not really transient cannot keep a round retrying every night for ever.

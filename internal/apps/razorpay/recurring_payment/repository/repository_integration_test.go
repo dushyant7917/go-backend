@@ -494,3 +494,61 @@ func TestTheDebitDueQuerySelectsOnlyActivePaymentsWithALiveAttemptDueByTheCutoff
 		}
 	}
 }
+
+// Metadata is merged and the cancel flag (with its first-try time) removed without touching anything else, updated_at included.
+func TestMergingMetadataAndClearingTheCancelFlagTouchOnlyMetadata(t *testing.T) {
+	r := newRig(t)
+	rp, _ := r.payment(rpOpts{status: "expired", token: true, flagged: true, cycle: "failed", cycleNum: 1})
+	old := r.now.Add(-30 * 24 * time.Hour)
+	must(t, r.db.Exec(`UPDATE recurring_payments SET updated_at = ?, metadata = metadata || '{"keep": "me"}' WHERE id = ?`, old, rp).Error)
+
+	must(t, r.repo.MergeRecurringPaymentMetadata(rp, map[string]any{rollingbilling.GatewayCancelFirstTriedKey: "2026-12-04T19:25:00Z", rollingbilling.SweeperMarkKey: rollingbilling.HealMark("1:9", 2, r.now)}))
+	got, err := r.repo.FindRecurringPaymentByID(rp)
+	must(t, err)
+	if got.Metadata["keep"] != "me" || rollingbilling.HealsWithoutProgress(got.Metadata, "1:9", r.now) != 2 {
+		t.Fatalf("merge must keep the other keys and be readable: %v", got.Metadata)
+	}
+	if _, ok := rollingbilling.CancelFirstTried(got.Metadata); !ok {
+		t.Fatalf("first-try time missing: %v", got.Metadata)
+	}
+
+	must(t, r.repo.ClearGatewayCancelPending(rp))
+	got, err = r.repo.FindRecurringPaymentByID(rp)
+	must(t, err)
+	if _, ok := got.Metadata[rollingbilling.GatewayCancelPendingKey]; ok {
+		t.Fatalf("flag must be gone: %v", got.Metadata)
+	}
+	if _, ok := got.Metadata[rollingbilling.GatewayCancelFirstTriedKey]; ok || got.Metadata["keep"] != "me" {
+		t.Fatalf("the first-try time goes with the flag and the rest stays: %v", got.Metadata)
+	}
+	if got.UpdatedAt.Sub(old).Abs() > time.Second {
+		t.Errorf("updated_at must not move, got %v", got.UpdatedAt)
+	}
+}
+
+// The flagged tokens are taken never-tried first, then least recently tried, so ones that stay flagged cannot hold the front of
+// the queue and keep newly retired tokens from ever being cancelled.
+func TestTheCancelQueueTakesTurns(t *testing.T) {
+	r := newRig(t)
+	flagged := func(lastTried string, updated time.Duration) uuid.UUID {
+		id, _ := r.payment(rpOpts{status: "expired", token: true, flagged: true})
+		must(t, r.db.Exec(`UPDATE recurring_payments SET updated_at = ? WHERE id = ?`, r.now.Add(updated), id).Error)
+		if lastTried != "" {
+			must(t, r.repo.MergeRecurringPaymentMetadata(id, map[string]any{rollingbilling.GatewayCancelLastTriedKey: lastTried}))
+		}
+		return id
+	}
+	triedRecently := flagged("2026-12-04T23:50:00Z", -90*24*time.Hour) // the oldest row, but tried last
+	triedEarlier := flagged("2026-12-04T19:25:00Z", -60*24*time.Hour)
+	neverTried := flagged("", -time.Hour) // the newest row
+
+	got, err := r.repo.FindRecurringPaymentsPendingTokenCancel(1000)
+	must(t, err)
+	pos := map[uuid.UUID]int{}
+	for i, rp := range got {
+		pos[rp.ID] = i
+	}
+	if !(pos[neverTried] < pos[triedEarlier] && pos[triedEarlier] < pos[triedRecently]) {
+		t.Fatalf("order: never tried=%d, earlier=%d, recent=%d", pos[neverTried], pos[triedEarlier], pos[triedRecently])
+	}
+}

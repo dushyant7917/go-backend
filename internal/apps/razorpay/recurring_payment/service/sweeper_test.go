@@ -207,6 +207,22 @@ func (r *sweepRepo) SetCycleNextAttemptAtIfStale(id uuid.UUID, _, _ time.Time) (
 	}
 	return r.staleResult, nil
 }
+
+// MergeRecurringPaymentMetadata records the write and applies it to the rows the fake serves, as the database would.
+func (r *sweepRepo) MergeRecurringPaymentMetadata(id uuid.UUID, values map[string]any) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, list := range [][]models.RecurringPayment{r.stale, r.pending} {
+		for i := range list {
+			if list[i].ID == id {
+				for k, v := range values {
+					list[i].Metadata[k] = v
+				}
+			}
+		}
+	}
+	return nil
+}
 func (r *sweepRepo) ClearGatewayCancelPending(id uuid.UUID) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -246,6 +262,8 @@ type fakeToken struct {
 	cancel      func(customer, token string) (string, error)
 	cancelCalls int
 	fetchCalls  int
+	ineffective bool            // a cancel is accepted but the token stays live
+	cancelled   map[string]bool // tokens a cancel really took effect on (FetchToken then says cancelled)
 }
 
 func (f *fakeToken) FetchToken(_ context.Context, customer, token string) (*pkgrazorpay.Token, error) {
@@ -255,16 +273,30 @@ func (f *fakeToken) FetchToken(_ context.Context, customer, token string) (*pkgr
 	if f.fetch != nil {
 		return f.fetch(customer, token)
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cancelled[token] {
+		return &pkgrazorpay.Token{ID: token, Status: "cancelled"}, nil
+	}
 	return &pkgrazorpay.Token{ID: token, Status: "confirmed"}, nil
 }
 func (f *fakeToken) CancelToken(_ context.Context, customer, token string) (string, error) {
 	f.mu.Lock()
 	f.cancelCalls++
 	f.mu.Unlock()
+	status, err := "cancellation_initiated", error(nil)
 	if f.cancel != nil {
-		return f.cancel(customer, token)
+		status, err = f.cancel(customer, token)
 	}
-	return "cancellation_initiated", nil
+	if err == nil && !f.ineffective {
+		f.mu.Lock()
+		if f.cancelled == nil {
+			f.cancelled = map[string]bool{}
+		}
+		f.cancelled[token] = true
+		f.mu.Unlock()
+	}
+	return status, err
 }
 
 func newSweepService(t *testing.T, r *sweepRepo, tok *fakeToken) *recurringPaymentService {
@@ -495,7 +527,8 @@ func TestCancelRetiredTokensOutcomes(t *testing.T) {
 		wantCalls   int
 	}{
 		{"cancelled", nil, true, 1},
-		{"already gone (invalid_mandate_state)", apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "invalid_mandate_state"), true, 1},
+		// "already gone" while the token still reads confirmed is not believed
+		{"already gone (invalid_mandate_state) but still confirmed", apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "invalid_mandate_state"), false, 1},
 		{"rejected by Razorpay: kept for a human", apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "something_else"), false, 1},
 		{"a gateway outage is retried (3 tries) then kept", apiError(http.StatusServiceUnavailable, "SERVER_ERROR", "down"), false, 3},
 		{"a transport error is retried then kept", errors.New("connection reset"), false, 3},
@@ -669,4 +702,150 @@ type okUserRepo struct{ userRepo.UserRepository }
 
 func (okUserRepo) FindByID(id uuid.UUID) (*userModels.User, error) {
 	return &userModels.User{ID: id}, nil
+}
+
+func flaggedPayment() (*sweepRepo, models.RecurringPayment) {
+	r := newSweepRepo()
+	rp, _ := activePayment(models.BillingCycleStatusPaid, 2)
+	rp.Status = models.RecurringPaymentStatusExpired
+	rp.Metadata[rollingbilling.GatewayCancelPendingKey] = true
+	r.pending = []models.RecurringPayment{rp}
+	return r, rp
+}
+
+// A token already dead at Razorpay (cancelled by hand, say) is confirmed by reading it: no cancel call.
+func TestCancelRetiredTokensClearsATokenAlreadyDeadWithoutCancellingIt(t *testing.T) {
+	for _, status := range []string{"cancelled", "expired", "rejected"} {
+		r, rp := flaggedPayment()
+		tok := tokenAt(map[string]string{*rp.TokenID: status})
+		if err := newSweepService(t, r, tok).CancelRetiredTokens(); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.cleared) != 1 || tok.cancelCalls != 0 {
+			t.Errorf("%s: cleared=%d cancel calls=%d, want cleared with no cancel", status, len(r.cleared), tok.cancelCalls)
+		}
+	}
+}
+
+func TestCancelRetiredTokensWaitsWhileRazorpayIsStillCancelling(t *testing.T) {
+	r, rp := flaggedPayment()
+	tok := tokenAt(map[string]string{*rp.TokenID: "cancellation_initiated"})
+	if err := newSweepService(t, r, tok).CancelRetiredTokens(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.cleared) != 0 || tok.cancelCalls != 0 {
+		t.Fatalf("in progress: keep the flag and do not cancel again, cleared=%d calls=%d", len(r.cleared), tok.cancelCalls)
+	}
+}
+
+// The bug this replaces: Razorpay accepted a cancel, the flag was cleared, and the token stayed live for ever.
+func TestAnAcceptedCancelThatDoesNotTakeEffectIsRetriedAndRemembered(t *testing.T) {
+	r, rp := flaggedPayment()
+	tok := &fakeToken{ineffective: true}
+	svc := newSweepService(t, r, tok)
+	for run := 1; run <= 2; run++ {
+		if err := svc.CancelRetiredTokens(); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.cleared) != 0 || tok.cancelCalls != run {
+			t.Fatalf("run %d: the token is still live: cleared=%d calls=%d", run, len(r.cleared), tok.cancelCalls)
+		}
+	}
+	if _, tried := rollingbilling.CancelFirstTried(r.pending[0].Metadata); !tried {
+		t.Fatalf("the first try must be recorded: %v", r.pending[0].Metadata)
+	}
+	tok.ineffective = false
+	if err := svc.CancelRetiredTokens(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.cleared) != 1 || r.cleared[0] != rp.ID {
+		t.Fatalf("confirmed cancelled: the flag must be cleared, got %v", r.cleared)
+	}
+}
+
+func TestCancelRetiredTokensBelievesAlreadyGoneOnlyWhenTheTokenCannotBeRead(t *testing.T) {
+	r, _ := flaggedPayment()
+	gone := apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "invalid_mandate_state")
+	tok := &fakeToken{
+		fetch: func(_, _ string) (*pkgrazorpay.Token, error) {
+			return nil, apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "no such token")
+		},
+		cancel: func(_, _ string) (string, error) { return "", gone },
+	}
+	if err := newSweepService(t, r, tok).CancelRetiredTokens(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.cleared) != 1 {
+		t.Fatalf("an unreadable token Razorpay says is gone: clear the flag, got %d", len(r.cleared))
+	}
+}
+
+// A payment the sweeper keeps rescheduling while nothing comes of it is rescheduled only
+// rollingbilling.SweeperMaxHealsWithoutProgress times; once it makes progress it can be healed again.
+func TestSweeperStopsReschedulingAPaymentThatNeverProducesAnything(t *testing.T) {
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPaid, 0)
+	r.stale, r.cycles[rp.ID] = []models.RecurringPayment{rp}, bc
+	svc := newSweepService(t, r, &fakeToken{})
+	for run := 1; run <= rollingbilling.SweeperMaxHealsWithoutProgress+2; run++ {
+		r.movedNextCharge = nil // stale again: the notice cron got nowhere
+		if err := svc.HealStaleSchedules(); err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if run <= rollingbilling.SweeperMaxHealsWithoutProgress {
+			want = 1
+		}
+		if len(r.movedNextCharge) != want {
+			t.Fatalf("run %d: rescheduled %d times, want %d (%v)", run, len(r.movedNextCharge), want, r.stale[0].Metadata)
+		}
+	}
+	// a billing cycle appears: that is progress, so a later stale date is healed again
+	r.cycles[rp.ID] = &models.BillingCycle{ID: uuid.New(), RecurringPaymentID: rp.ID, CycleNumber: 1, Status: models.BillingCycleStatusPaid}
+	r.movedNextCharge = nil
+	if err := svc.HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.movedNextCharge) != 1 {
+		t.Fatalf("after progress the payment can be rescheduled again, got %d", len(r.movedNextCharge))
+	}
+}
+
+// A read that failed only temporarily must not let an "already gone" answer clear the flag: the next run reads the token.
+func TestAlreadyGoneAfterATemporaryReadFailureKeepsTheFlag(t *testing.T) {
+	r, _ := flaggedPayment()
+	tok := &fakeToken{
+		fetch: func(_, _ string) (*pkgrazorpay.Token, error) {
+			return nil, apiError(http.StatusServiceUnavailable, "SERVER_ERROR", "down")
+		},
+		cancel: func(_, _ string) (string, error) {
+			return "", apiError(http.StatusBadRequest, "BAD_REQUEST_ERROR", "invalid_mandate_state")
+		},
+	}
+	if err := newSweepService(t, r, tok).CancelRetiredTokens(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.cleared) != 0 {
+		t.Fatalf("nothing was confirmed: the flag must stay, cleared %v", r.cleared)
+	}
+	// and it is not a refusal a person has to act on
+	if got := newSweepService(t, r, tok).cancelRetiredToken(r.pending[0]); got.outcome != cancelWaiting {
+		t.Fatalf("outcome = %q, want waiting", got.outcome)
+	}
+}
+
+// A capped row does not use up the examination budget, so it must not cost a Razorpay call either: after a mass outage there can
+// be any number of them.
+func TestACappedPaymentIsSkippedWithoutAskingRazorpay(t *testing.T) {
+	r := newSweepRepo()
+	rp, bc := activePayment(models.BillingCycleStatusPaid, 0)
+	rp.Metadata[rollingbilling.SweeperMarkKey] = rollingbilling.HealMark(rollingbilling.HealProgress(0, 0), rollingbilling.SweeperMaxHealsWithoutProgress, time.Now())
+	r.stale, r.cycles[rp.ID] = []models.RecurringPayment{rp}, bc
+	tok := &fakeToken{}
+	if err := newSweepService(t, r, tok).HealStaleSchedules(); err != nil {
+		t.Fatal(err)
+	}
+	if tok.fetchCalls != 0 || len(r.movedNextCharge) != 0 {
+		t.Fatalf("capped: want no Razorpay call and no reschedule, fetches=%d moved=%d", tok.fetchCalls, len(r.movedNextCharge))
+	}
 }

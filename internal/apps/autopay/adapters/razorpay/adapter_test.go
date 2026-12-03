@@ -397,3 +397,18 @@ func TestRateLimitIsReportedWithRetryAfter(t *testing.T) {
 		t.Fatalf("a 429 must be a transient rate-limit error carrying Retry-After: %v", err)
 	}
 }
+
+// "cancellation_initiated" is a cancel Razorpay accepted but has not finished: nothing can be debited, but it is not confirmed
+// dead, so the core must keep it flagged.
+func TestAMandateRazorpayIsStillCancellingIsReportedAsInProgress(t *testing.T) {
+	for status, inProgress := range map[string]bool{"cancellation_initiated": true, "cancelled": false, "confirmed": false} {
+		a := newAdapter(t, &fake{token: func() (*pkgrazorpay.Token, error) { return &pkgrazorpay.Token{ID: "token_1", Status: status}, nil }})
+		st, err := a.FetchMandateStatus(context.Background(), gateway.MandateRef{GatewayMandateID: "token_1", GatewayCustomerID: "cust_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CancelInProgress != inProgress {
+			t.Errorf("%s: CancelInProgress = %v, want %v", status, st.CancelInProgress, inProgress)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"go-backend/internal/common/rollingbilling"
 	"testing"
 	"time"
 
@@ -490,5 +491,29 @@ func TestANotificationRejectedOnAMandateTheGatewayReportsCancelledIsNotCounted(t
 	}
 	if a := h.latestAttempt(id); a.Status == models.ChargeAttemptStatusDebitFailed {
 		t.Fatalf("the attempt must not be failed (and counted) over a mandate that is gone: %s", a.Status)
+	}
+}
+
+// A mandate the sweeper keeps rescheduling while nothing comes of it (its notice fails every time) is rescheduled only
+// rollingbilling.SweeperMaxHealsWithoutProgress times, then left alone.
+func TestSweeperStopsReschedulingAMandateThatNeverProducesAnything(t *testing.T) {
+	h := newHarness(t)
+	id := h.activeMandate()
+	h.paidFirstRound(id)
+	h.settle()
+	for run := 1; run <= rollingbilling.SweeperMaxHealsWithoutProgress+2; run++ {
+		stale := h.now().AddDate(0, 0, -10) // the notice cron never got anywhere, so it is stale again
+		h.setNextDue(id, &stale)
+		askedBefore := h.gw.count("mandateStatus")
+		h.sweep()
+		m := h.mandate(id)
+		healed := !m.NextChargeDueAt.Equal(stale)
+		if want := run <= rollingbilling.SweeperMaxHealsWithoutProgress; healed != want {
+			t.Fatalf("run %d: rescheduled = %v, want %v (metadata %v)", run, healed, want, m.Metadata)
+		}
+		// a capped mandate costs no gateway call
+		if asked := h.gw.count("mandateStatus"); !healed && asked != askedBefore {
+			t.Fatalf("run %d: a capped mandate must not be asked about, %d calls", run, asked-askedBefore)
+		}
 	}
 }

@@ -218,7 +218,7 @@ func (a *Adapter) FetchMandateStatus(ctx context.Context, ref gateway.MandateRef
 	if err != nil {
 		return nil, classify(err, false, false)
 	}
-	return &gateway.MandateStatus{State: mandateState(tok.Status), GatewayMandateID: tok.ID}, nil
+	return &gateway.MandateStatus{State: mandateState(tok.Status), GatewayMandateID: tok.ID, CancelInProgress: strings.EqualFold(tok.Status, "cancellation_initiated")}, nil
 }
 
 // CancelMandate asks Razorpay to cancel the token. Razorpay only acknowledges ("cancellation_initiated"): the final

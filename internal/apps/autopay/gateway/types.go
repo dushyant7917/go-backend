@@ -78,6 +78,9 @@ const (
 type MandateStatus struct {
 	State            MandateState
 	GatewayMandateID string
+	// CancelInProgress: the gateway has accepted a cancellation it has not finished (State is MandateCancelled: nothing can be
+	// debited meanwhile). It can still fail, so the mandate is not confirmed dead until this clears.
+	CancelInProgress bool
 }
 
 // ---- Charge attempt: pre-debit notification and debit ----

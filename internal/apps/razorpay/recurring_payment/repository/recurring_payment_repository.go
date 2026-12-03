@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"encoding/json"
 	"time"
 
 	"go-backend/internal/common/rollingbilling"
@@ -41,6 +42,7 @@ type RecurringPaymentRepository interface {
 	CloseBillingCycleIfPending(tx *gorm.DB, cycleID uuid.UUID, status models.BillingCycleStatus) (bool, error)
 	FindRecurringPaymentsPendingTokenCancel(limit int) ([]models.RecurringPayment, error)
 	ClearGatewayCancelPending(id uuid.UUID) error
+	MergeRecurringPaymentMetadata(id uuid.UUID, values map[string]any) error
 
 	// Nightly token-status refresh: the active payments whose attempt is due for debit tonight
 	FindActiveRecurringPaymentsWithAttemptDueBefore(cutoff time.Time) ([]models.RecurringPayment, error)
@@ -441,20 +443,33 @@ func (r *recurringPaymentRepository) CloseBillingCycleIfPending(tx *gorm.DB, cyc
 }
 
 // FindRecurringPaymentsPendingTokenCancel returns the expired / cancelled recurring payments we retired ourselves whose
-// Razorpay token has not been cancelled yet (metadata.gateway_cancel_pending = true), oldest first.
+// Razorpay token has not been confirmed cancelled yet (metadata.gateway_cancel_pending = true): never-tried ones first, then the
+// least recently tried (metadata.gateway_cancel_last_tried_at), updated_at breaking ties.
 func (r *recurringPaymentRepository) FindRecurringPaymentsPendingTokenCancel(limit int) ([]models.RecurringPayment, error) {
 	var rps []models.RecurringPayment
 	err := r.db.Where("status IN ? AND token_id IS NOT NULL AND metadata ->> '"+rollingbilling.GatewayCancelPendingKey+"' = 'true'",
 		[]models.RecurringPaymentStatus{models.RecurringPaymentStatusExpired, models.RecurringPaymentStatusCancelled}).
-		Order("updated_at ASC").Limit(limit).Find(&rps).Error
+		// never tried first, then least recently tried: rows that stay flagged take turns instead of holding the front for ever
+		Order("metadata ->> '" + rollingbilling.GatewayCancelLastTriedKey + "' ASC NULLS FIRST, updated_at ASC").
+		Limit(limit).Find(&rps).Error
 	return rps, err
 }
 
-// ClearGatewayCancelPending removes the cancellation flag WITHOUT touching updated_at (the push-eligibility query reads
-// updated_at of expired / cancelled payments to find lapsed customers).
+// ClearGatewayCancelPending removes the cancellation flag (and when it was tried) WITHOUT touching updated_at.
 func (r *recurringPaymentRepository) ClearGatewayCancelPending(id uuid.UUID) error {
 	return r.db.Model(&models.RecurringPayment{}).Where("id = ?", id).
-		UpdateColumn("metadata", gorm.Expr("metadata - ?::text", rollingbilling.GatewayCancelPendingKey)).Error
+		UpdateColumn("metadata", gorm.Expr("metadata - ?::text - ?::text - ?::text", rollingbilling.GatewayCancelPendingKey, rollingbilling.GatewayCancelFirstTriedKey, rollingbilling.GatewayCancelLastTriedKey)).Error
+}
+
+// MergeRecurringPaymentMetadata sets the given metadata keys, leaving the others and every column but metadata (updated_at
+// included) as they are.
+func (r *recurringPaymentRepository) MergeRecurringPaymentMetadata(id uuid.UUID, values map[string]any) error {
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	return r.db.Model(&models.RecurringPayment{}).Where("id = ?", id).
+		UpdateColumn("metadata", gorm.Expr("COALESCE(metadata, '{}'::jsonb) || ?::jsonb", string(raw))).Error
 }
 
 // FindPendingBillingCyclesForRetry finds billing cycles that need retry processing

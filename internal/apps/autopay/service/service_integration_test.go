@@ -43,6 +43,8 @@ type fakeGateway struct {
 	fetchAttempt      func(gateway.ChargeAttemptRef) (*gateway.ChargeAttemptStatus, error)
 	parseWebhook      func(http.Header, []byte) ([]gateway.Event, error)
 	cancelErr         error
+	cancelIneffective bool            // the cancel is accepted (or answered "already gone") but the mandate stays live
+	cancelledIDs      map[string]bool // the mandates a cancel really took effect on (FetchMandateStatus then says cancelled)
 }
 
 func newFakeGateway() *fakeGateway {
@@ -91,10 +93,23 @@ func (f *fakeGateway) FetchMandateStatus(_ context.Context, r gateway.MandateRef
 	if f.mandateStatus != nil {
 		return f.mandateStatus(r)
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cancelledIDs[r.MerchantAutopayID] {
+		return &gateway.MandateStatus{State: gateway.MandateCancelled}, nil
+	}
 	return &gateway.MandateStatus{State: gateway.MandateActive}, nil
 }
-func (f *fakeGateway) CancelMandate(_ context.Context, _ gateway.MandateRef) error {
+func (f *fakeGateway) CancelMandate(_ context.Context, r gateway.MandateRef) error {
 	f.hit("cancel")
+	if !f.cancelIneffective && (f.cancelErr == nil || gateway.IsKind(f.cancelErr, gateway.ErrorKindAlreadyProcessed)) {
+		f.mu.Lock()
+		if f.cancelledIDs == nil {
+			f.cancelledIDs = map[string]bool{}
+		}
+		f.cancelledIDs[r.MerchantAutopayID] = true
+		f.mu.Unlock()
+	}
 	return f.cancelErr
 }
 func (f *fakeGateway) SendPreDebitNotification(_ context.Context, r gateway.PreDebitNotificationRequest) (*gateway.PreDebitNotificationResult, error) {
@@ -1114,12 +1129,13 @@ func TestGatewayCancelOutcomeOfARetiredMandateDecidesWhetherTheNextSyncRetries(t
 		err         error
 		wantPending bool
 	}{
-		"cancelled":       {err: nil},
-		"already gone":    {err: gateway.NewError(gateway.ErrorKindAlreadyProcessed, "nothing_to_cancel", "already cancelled", nil)},
-		"not usable":      {err: gateway.NewError(gateway.ErrorKindMandateInvalid, "subscription_not_active", "not active", nil)},
-		"rejected":        {err: gateway.NewError(gateway.ErrorKindRejectedPermanently, "x", "cannot cancel", nil), wantPending: true},
-		"gateway outage":  {err: transient(), wantPending: true},
-		"unknown outcome": {err: gateway.NewError(gateway.ErrorKindOutcomeUnknown, "transport", "timeout", nil), wantPending: true},
+		"cancelled":    {err: nil},
+		"already gone": {err: gateway.NewError(gateway.ErrorKindAlreadyProcessed, "nothing_to_cancel", "already cancelled", nil)},
+		// "not usable" while the gateway still shows the mandate live is not believed
+		"not usable but shown live": {err: gateway.NewError(gateway.ErrorKindMandateInvalid, "subscription_not_active", "not active", nil), wantPending: true},
+		"rejected":                  {err: gateway.NewError(gateway.ErrorKindRejectedPermanently, "x", "cannot cancel", nil), wantPending: true},
+		"gateway outage":            {err: transient(), wantPending: true},
+		"unknown outcome":           {err: gateway.NewError(gateway.ErrorKindOutcomeUnknown, "transport", "timeout", nil), wantPending: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
@@ -1175,5 +1191,149 @@ func TestAuthorizationCompletedAfterWeClosedTheMandateIsCancelledAtTheGateway(t 
 	}
 	if h.gw.count("cancel") != 1 {
 		t.Fatalf("the sync run must cancel it at the gateway, got %d calls", h.gw.count("cancel"))
+	}
+}
+
+// "Not usable" for a mandate the gateway does not show as live means there is nothing to cancel.
+func TestAMandateTheGatewayShowsNotLiveAndNotUsableHasNothingToCancel(t *testing.T) {
+	h := newHarness(t)
+	id := h.activeMandate()
+	h.retireByFailingEveryAttempt(id)
+	h.gw.mandateStatus = func(gateway.MandateRef) (*gateway.MandateStatus, error) {
+		return &gateway.MandateStatus{State: gateway.MandateAwaitingAuthorization}, nil
+	}
+	h.gw.cancelErr = gateway.NewError(gateway.ErrorKindMandateInvalid, "token_missing", "no token", nil)
+	if err := h.svc.SyncFromGateway(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if h.mandate(id).GatewayCancelPending() {
+		t.Fatal("nothing is live at the gateway: the flag must be cleared")
+	}
+}
+
+// A cancel the gateway accepts (or calls "already gone") that does not take effect keeps the flag, so the next run cancels again;
+// the flag is cleared only once the gateway shows the mandate cancelled.
+func TestACancelThatDoesNotTakeEffectKeepsTheFlagUntilTheGatewayConfirms(t *testing.T) {
+	for name, err := range map[string]error{
+		"accepted":     nil,
+		"already gone": gateway.NewError(gateway.ErrorKindAlreadyProcessed, "invalid_mandate_state", "invalid", nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			id := h.activeMandate()
+			h.retireByFailingEveryAttempt(id)
+			h.gw.cancelErr, h.gw.cancelIneffective = err, true
+
+			for run := 1; run <= 2; run++ {
+				if err := h.svc.SyncFromGateway(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				m := h.mandate(id)
+				if !m.GatewayCancelPending() {
+					t.Fatalf("run %d: the mandate is still live, the flag must stay", run)
+				}
+				if _, tried := rollingbilling.CancelFirstTried(m.Metadata); !tried {
+					t.Fatalf("run %d: the first try must be remembered: %v", run, m.Metadata)
+				}
+				if h.gw.count("cancel") != run {
+					t.Fatalf("run %d: it must be cancelled again, got %d calls", run, h.gw.count("cancel"))
+				}
+			}
+
+			h.gw.cancelIneffective = false
+			if err := h.svc.SyncFromGateway(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			m := h.mandate(id)
+			if m.GatewayCancelPending() {
+				t.Fatal("confirmed cancelled: the flag must be cleared")
+			}
+			if _, tried := rollingbilling.CancelFirstTried(m.Metadata); tried {
+				t.Fatalf("the first-try time goes with the flag: %v", m.Metadata)
+			}
+		})
+	}
+}
+
+// While the gateway is still processing a cancellation it is neither cancelled again nor believed done.
+func TestACancellationInProgressIsWaitedFor(t *testing.T) {
+	h := newHarness(t)
+	id := h.activeMandate()
+	h.retireByFailingEveryAttempt(id)
+	inProgress := true
+	h.gw.mandateStatus = func(gateway.MandateRef) (*gateway.MandateStatus, error) {
+		return &gateway.MandateStatus{State: gateway.MandateCancelled, CancelInProgress: inProgress}, nil
+	}
+	if err := h.svc.SyncFromGateway(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !h.mandate(id).GatewayCancelPending() || h.gw.count("cancel") != 0 {
+		t.Fatalf("in progress: keep the flag, do not cancel again (calls=%d)", h.gw.count("cancel"))
+	}
+	inProgress = false
+	if err := h.svc.SyncFromGateway(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if h.mandate(id).GatewayCancelPending() || h.gw.count("cancel") != 0 {
+		t.Fatal("confirmed cancelled: clear without another cancel call")
+	}
+}
+
+// After an accepted cancel, "awaiting authorization" is not confirmation (adapters report any status they do not know that way):
+// the flag stays unless the cancel itself said there was nothing to cancel.
+func TestAnUnconfirmedStateAfterAnAcceptedCancelKeepsTheFlag(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err         error
+		wantPending bool
+	}{
+		"accepted":          {err: nil, wantPending: true},
+		"nothing to cancel": {err: gateway.NewError(gateway.ErrorKindAlreadyProcessed, "nothing_to_cancel", "never authorized", nil)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			id := h.activeMandate()
+			h.retireByFailingEveryAttempt(id)
+			h.gw.cancelErr = tc.err
+			h.gw.mandateStatus = func(gateway.MandateRef) (*gateway.MandateStatus, error) {
+				return &gateway.MandateStatus{State: gateway.MandateAwaitingAuthorization}, nil
+			}
+			if err := h.svc.SyncFromGateway(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.mandate(id).GatewayCancelPending(); got != tc.wantPending {
+				t.Fatalf("flag kept = %v, want %v", got, tc.wantPending)
+			}
+		})
+	}
+}
+
+// A mandate the gateway could not be read for must not be cleared on a "not usable" answer.
+func TestNotUsableAfterATemporaryReadFailureKeepsTheFlag(t *testing.T) {
+	h := newHarness(t)
+	id := h.activeMandate()
+	h.retireByFailingEveryAttempt(id)
+	h.gw.cancelErr = gateway.NewError(gateway.ErrorKindMandateInvalid, "subscription_not_active", "not active", nil)
+	h.gw.mandateStatus = func(gateway.MandateRef) (*gateway.MandateStatus, error) { return nil, transient() }
+	_ = h.svc.SyncFromGateway(context.Background())
+	if !h.mandate(id).GatewayCancelPending() {
+		t.Fatal("nothing was confirmed: the flag must stay")
+	}
+}
+
+// A gateway that will not show the mandate at all and says there is nothing to cancel is believed (else the flag would stay for
+// ever); a temporary read failure is not (see TestNotUsableAfterATemporaryReadFailureKeepsTheFlag).
+func TestNothingToCancelOnAMandateTheGatewayWillNotShowClearsTheFlag(t *testing.T) {
+	h := newHarness(t)
+	id := h.activeMandate()
+	h.retireByFailingEveryAttempt(id)
+	h.gw.cancelErr = gateway.NewError(gateway.ErrorKindAlreadyProcessed, "invalid_mandate_state", "not cancellable", nil)
+	h.gw.mandateStatus = func(gateway.MandateRef) (*gateway.MandateStatus, error) {
+		return nil, gateway.NewError(gateway.ErrorKindRejectedPermanently, "BAD_REQUEST_ERROR", "no such token", nil)
+	}
+	if err := h.svc.SyncFromGateway(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if h.mandate(id).GatewayCancelPending() {
+		t.Fatal("there is nothing more to learn about this mandate: the flag must be cleared")
 	}
 }

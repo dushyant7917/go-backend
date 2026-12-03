@@ -623,35 +623,116 @@ func (s *Service) SyncFromGateway(ctx context.Context) error {
 	})
 }
 
-// cancelRetiredMandateAtGateway cancels, at the gateway, a recurring mandate the core retired itself (all attempts
-// failed, or authorized after it was closed) and then clears its gateway_cancel_pending flag:
-//   - cancelled, or already cancelled/expired at the gateway: done;
-//   - the gateway says the mandate is not usable (nothing live to cancel): done, but alert when we never knew its
-//     gateway id, because then we could not even identify it;
-//   - a definite rejection: keep the flag (the next run retries, and once someone cancels it in the gateway's
-//     dashboard the retry reports it already gone) and alert;
-//   - anything else (outage, unknown outcome): keep the flag, the next run retries.
+// cancelRetiredMandateAtGateway cancels, at the gateway, a recurring mandate the core retired itself (all attempts failed, or
+// authorized after it was closed). Its gateway_cancel_pending flag is cleared only once the mandate is CONFIRMED to have
+// nothing live: a cancel the gateway accepts can still fail later (a UPI revoke at the customer's bank), and an "already gone"
+// answer has been wrong. Each run:
+//   - the gateway shows it cancelled or expired: clear;
+//   - the gateway is still cancelling it: wait;
+//   - otherwise cancel it, then clear only if the gateway now shows nothing live, else look again next run;
+//   - "the mandate is not usable" for one the gateway does not show live: nothing to cancel, clear (alert when we never knew its
+//     gateway id, because then we could not even identify it);
+//   - a refusal: keep the flag and alert with the gateway's reason (once someone cancels it in the gateway's dashboard the next
+//     run confirms it and clears the flag);
+//   - anything else (outage, unknown outcome): keep the flag.
+//
+// A mandate still not confirmed cancelled rollingbilling.CancelStaleAfter after the first try is reported to Sentry.
 func (s *Service) cancelRetiredMandateAtGateway(ctx context.Context, rg *ResolvedGateway, m models.AutopayMandate) error {
 	who := fmt.Sprintf("autopay mandate %s (%s, %s) is %s locally", m.ID, rg.Config.Gateway, m.MerchantAutopayID, m.Status)
 	if !rg.Gateway.Capabilities().SupportsMandateCancellation {
 		alert(who + " and the gateway cannot cancel mandates through its API: cancel it in the gateway dashboard")
-	} else if err := s.cancelMandateAtGateway(ctx, rg, &m, cronClass); err != nil {
-		kind, _ := gateway.KindOf(err)
-		if kind != gateway.ErrorKindMandateInvalid { // "not usable" means nothing live to cancel: done
-			if kind == gateway.ErrorKindRejectedPermanently {
-				alert(fmt.Sprintf("%s but the gateway refused to cancel it, so it keeps billing a maintenance fee: cancel it in the gateway dashboard: %v", who, err))
-			}
-			return fmt.Errorf("cancel retired mandate %s at %s: %w", m.ID, rg.Config.Gateway, err)
+		return s.clearGatewayCancelFlag(m.ID)
+	}
+	fetch := func() (*gateway.MandateStatus, error) {
+		return Call(ctx, s.policyFor(rg, cronClass), func(ctx context.Context) (*gateway.MandateStatus, error) {
+			return rg.Gateway.FetchMandateStatus(ctx, mandateRef(&m))
+		})
+	}
+	live := func(st *gateway.MandateStatus) bool {
+		return st.State == gateway.MandateActive || st.State == gateway.MandatePaused
+	}
+
+	temporary := func(err error) bool {
+		return gateway.IsKind(err, gateway.ErrorKindTransient) || gateway.IsKind(err, gateway.ErrorKindOutcomeUnknown)
+	}
+	before, fetchErr := fetch()
+	if fetchErr == nil {
+		if before.CancelInProgress {
+			return s.keepGatewayCancelFlag(m, who+" and the gateway is still cancelling it", false)
 		}
-		if m.GatewayMandateID == nil {
-			alert(fmt.Sprintf("%s but has no gateway mandate id, so it could not be cancelled at the gateway: check it in the gateway dashboard: %v", who, err))
+		if before.State == gateway.MandateCancelled || before.State == gateway.MandateExpired {
+			return s.clearGatewayCancelFlag(m.ID)
 		}
 	}
-	return s.mutateMandate(m.ID, func(mm *models.AutopayMandate, _ *models.AutopayBillingCycle) Effects {
+
+	_, err := Call(ctx, s.policyFor(rg, cronClass), func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, rg.Gateway.CancelMandate(ctx, mandateRef(&m))
+	})
+	nothingToCancel := gateway.IsKind(err, gateway.ErrorKindAlreadyProcessed)
+	if err != nil && !nothingToCancel {
+		kind, _ := gateway.KindOf(err)
+		shownLive := fetchErr == nil && live(before)
+		// "not usable" means nothing live to cancel, unless the gateway shows it live or could not be read just now
+		unread := temporary(fetchErr)
+		if kind == gateway.ErrorKindMandateInvalid && !shownLive && !unread {
+			if m.GatewayMandateID == nil {
+				alert(fmt.Sprintf("%s but has no gateway mandate id, so it could not be cancelled at the gateway: check it in the gateway dashboard: %v", who, err))
+			}
+			return s.clearGatewayCancelFlag(m.ID)
+		}
+		// (a "not usable" answer for a mandate we could not read just now is not a refusal: the next run reads it)
+		refused := kind == gateway.ErrorKindRejectedPermanently || (kind == gateway.ErrorKindMandateInvalid && !unread)
+		if refused {
+			alert(fmt.Sprintf("%s but the gateway refused to cancel it, so it keeps billing a maintenance fee: cancel it in the gateway dashboard: %v", who, err))
+		}
+		if keepErr := s.keepGatewayCancelFlag(m, fmt.Sprintf("%s and cancelling it fails (%v)", who, err), refused); keepErr != nil {
+			return keepErr
+		}
+		return fmt.Errorf("cancel retired mandate %s at %s: %w", m.ID, rg.Config.Gateway, err)
+	}
+
+	// confirmed means the gateway shows it cancelled or expired. A mandate never authorized counts only when the cancel itself
+	// said there was nothing to cancel: some adapters report any status they do not know as awaiting authorization.
+	after, afterErr := fetch()
+	// the gateway will not show the mandate at all (definite refusals, not outages) and the cancel said there is nothing to
+	// cancel: that is all there will ever be to learn (the same rule as the old stack's cancelRetiredToken)
+	if nothingToCancel && fetchErr != nil && !temporary(fetchErr) && afterErr != nil && !temporary(afterErr) {
+		return s.clearGatewayCancelFlag(m.ID)
+	}
+	if afterErr == nil && !after.CancelInProgress && (after.State == gateway.MandateCancelled || after.State == gateway.MandateExpired ||
+		(after.State == gateway.MandateAwaitingAuthorization && nothingToCancel)) {
+		return s.clearGatewayCancelFlag(m.ID)
+	}
+	return s.keepGatewayCancelFlag(m, who+" and the gateway has not confirmed the cancellation", false)
+}
+
+// clearGatewayCancelFlag removes a mandate's pending-cancellation flag.
+func (s *Service) clearGatewayCancelFlag(mandateID uuid.UUID) error {
+	return s.mutateMandate(mandateID, func(mm *models.AutopayMandate, _ *models.AutopayBillingCycle) Effects {
 		if _, ok := mm.Metadata[models.MetadataKeyGatewayCancelPending]; !ok {
 			return Effects{Ignored: "duplicate"}
 		}
 		delete(mm.Metadata, models.MetadataKeyGatewayCancelPending)
+		delete(mm.Metadata, rollingbilling.GatewayCancelFirstTriedKey)
+		return Effects{Changed: true}
+	})
+}
+
+// keepGatewayCancelFlag leaves the flag for the next run, remembering when the first unconfirmed try was, and reports a mandate
+// that has stayed unconfirmed for rollingbilling.CancelStaleAfter, unless the caller has already reported it in this run.
+func (s *Service) keepGatewayCancelFlag(m models.AutopayMandate, why string, reported bool) error {
+	fmt.Printf("[autopay_sync_from_gateway] %s: keeping the cancellation flag\n", why)
+	if _, tried := rollingbilling.CancelFirstTried(m.Metadata); tried {
+		if first, stale := rollingbilling.CancelStale(m.Metadata, s.now()); stale && !reported {
+			alert(fmt.Sprintf("%s: still not confirmed cancelled since %s: check it in the gateway dashboard", why, first.Format(time.RFC3339)))
+		}
+		return nil
+	}
+	return s.mutateMandate(m.ID, func(mm *models.AutopayMandate, _ *models.AutopayBillingCycle) Effects {
+		if !mm.GatewayCancelPending() {
+			return Effects{Ignored: "duplicate"}
+		}
+		mm.Metadata[rollingbilling.GatewayCancelFirstTriedKey] = s.now().Format(time.RFC3339)
 		return Effects{Changed: true}
 	})
 }

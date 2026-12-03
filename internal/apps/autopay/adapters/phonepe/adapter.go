@@ -169,7 +169,8 @@ func (a *Adapter) FetchMandateStatus(ctx context.Context, ref gateway.MandateRef
 	if err != nil {
 		return nil, classify(err, false, false)
 	}
-	return &gateway.MandateStatus{State: mandateState(sub.State), GatewayMandateID: sub.SubscriptionID}, nil
+	inProgress := strings.EqualFold(sub.State, pkgphonepe.SubscriptionCancelInProgress) || strings.EqualFold(sub.State, pkgphonepe.SubscriptionRevokeInProgress)
+	return &gateway.MandateStatus{State: mandateState(sub.State), GatewayMandateID: sub.SubscriptionID, CancelInProgress: inProgress}, nil
 }
 
 // CancelMandate cancels the subscription. A cancel PhonePe rejects is settled by the subscription's own state: one that

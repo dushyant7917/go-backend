@@ -10,6 +10,7 @@ import (
 	"go-backend/internal/common/billingwindow"
 	"go-backend/internal/common/parallel"
 	"go-backend/internal/common/rollingbilling"
+	"go-backend/pkg/utils"
 
 	"github.com/google/uuid"
 )
@@ -88,6 +89,21 @@ func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m 
 		return "", rollingbilling.SweepSkipped
 	}
 
+	// 0. stop rescheduling a mandate whose earlier reschedules produced nothing (no new cycle, no new attempt): something about it
+	// makes its billing fail every time, so it is only reported (see rollingbilling.SweeperMaxHealsWithoutProgress). Decided from
+	// the database alone, before any gateway call: capped rows do not use up the run's examination budget, so they must not cost
+	// gateway calls either.
+	roundSoFar, err := s.repo.FindChargeAttempts(latest.ID)
+	if err != nil {
+		return "", rollingbilling.SweepSkipped
+	}
+	progress := rollingbilling.HealProgress(latest.CycleNumber, len(roundSoFar))
+	heals := rollingbilling.HealsWithoutProgress(m.Metadata, progress, s.now())
+	if heals >= rollingbilling.SweeperMaxHealsWithoutProgress {
+		fmt.Printf("[%s] mandate %s was rescheduled %d times and still produced nothing: not rescheduling it again\n", name, m.ID, heals)
+		return "", rollingbilling.SweepCapped
+	}
+
 	// 1. the mandate itself, always asked of the gateway (a stale date can simply be a push we missed, even for a gateway that
 	// pushes its status): a paused / cancelled / expired mandate is applied locally and not healed; one we cannot check is skipped
 	switch s.fetchMandateLive(ctx, rg, &m) {
@@ -129,6 +145,13 @@ func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m 
 		}
 	}
 
+	remember := func(m *models.AutopayMandate) {
+		if m.Metadata == nil {
+			m.Metadata = utils.Metadata{}
+		}
+		m.Metadata[rollingbilling.SweeperMarkKey] = rollingbilling.HealMark(progress, heals+1, s.now())
+	}
+
 	// 3. heal under the mandate's row lock, re-checking that it is still stale
 	var kind rollingbilling.StaleKind
 	changed := false
@@ -145,6 +168,7 @@ func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m 
 				return Effects{Ignored: "stale"}
 			}
 			latest.NextChargeAttemptAt = &now
+			remember(m)
 			kind, changed = rollingbilling.StaleH2, true
 			return Effects{Changed: true}
 		}
@@ -152,6 +176,7 @@ func (s *Service) healStaleSchedule(ctx context.Context, rg *ResolvedGateway, m 
 			return Effects{Ignored: "stale"}
 		}
 		m.NextChargeDueAt = &now
+		remember(m)
 		kind, changed = rollingbilling.StaleH1, true
 		if latest.Status != models.BillingCycleStatusPaid {
 			kind = rollingbilling.StaleH3

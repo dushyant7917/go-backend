@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -54,7 +55,7 @@ func (f *fakeStale) heal(id uuid.UUID) (StaleKind, SweepOutcome) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	o := f.outcome[id]
-	if o != SweepSkipped {
+	if o != SweepSkipped && o != SweepCapped {
 		f.done[id] = true // healed and synced rows leave the stale set; skipped ones stay
 	}
 	return StaleH1, o
@@ -257,5 +258,73 @@ func TestSweepReportNamesTheSkippedRows(t *testing.T) {
 	msg := rep.Message("x", 10)
 	if !strings.Contains(msg, "and 5 more") || strings.Count(msg, "-") < 10*4 {
 		t.Errorf("the message names 10 ids and says how many more: %s", msg)
+	}
+}
+
+func TestHealsWithoutProgressCountsOnlyAtTheSameProgressAndForAWhile(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	progress := HealProgress(0, 1)
+	if HealsWithoutProgress(nil, progress, now) != 0 || HealsWithoutProgress(map[string]any{SweeperMarkKey: "junk"}, progress, now) != 0 {
+		t.Error("no mark means never rescheduled")
+	}
+	if got := HealsWithoutProgress(map[string]any{SweeperMarkKey: HealMark(progress, 2, now)}, progress, now); got != 2 {
+		t.Errorf("a mark written in this process: got %d", got)
+	}
+	// read back from the database the numbers are float64
+	stored := map[string]any{SweeperMarkKey: map[string]any{"progress": progress, "heals": float64(3), "at": now.Format(time.RFC3339)}}
+	if got := HealsWithoutProgress(stored, progress, now.Add(SweeperHealMemory-time.Hour)); got != 3 {
+		t.Errorf("a mark read from the database, still remembered: got %d", got)
+	}
+	// an outage must not stop a row for ever: after the memory runs out it is tried again
+	if got := HealsWithoutProgress(stored, progress, now.Add(SweeperHealMemory)); got != 0 {
+		t.Errorf("a forgotten mark starts the count again, got %d", got)
+	}
+	if got := HealsWithoutProgress(stored, HealProgress(1, 0), now); got != 0 {
+		t.Errorf("progress since the mark starts the count again, got %d", got)
+	}
+}
+
+// Capped rows are reported but do not use up the examination budget, so any number of them cannot hide the rows behind them.
+func TestSweepCappedRowsDoNotUseUpTheExaminationBudget(t *testing.T) {
+	// 100 capped rows ahead of 2 healable ones, with a batch of 10 (examination budget 30)
+	f := newFakeStale(102, func(i int) SweepOutcome {
+		if i < 100 {
+			return SweepCapped
+		}
+		return SweepHealed
+	})
+	rep, err := Sweep(10, f.find, func(id uuid.UUID) uuid.UUID { return id }, f.heal, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if healed, _ := SummarizeHealed(rep.Healed); healed != 2 {
+		t.Fatalf("the rows behind the capped ones must be reached, healed %d", healed)
+	}
+	if rep.Skipped != 100 || len(rep.SkippedIDs) != 100 || !rep.NeedsAlert() || rep.Backlog {
+		t.Errorf("capped rows are reported as skipped: skipped=%d ids=%d alert=%v backlog=%v", rep.Skipped, len(rep.SkippedIDs), rep.NeedsAlert(), rep.Backlog)
+	}
+}
+
+func TestCancelFirstTried(t *testing.T) {
+	if _, ok := CancelFirstTried(map[string]any{}); ok {
+		t.Error("no time recorded")
+	}
+	at, ok := CancelFirstTried(map[string]any{GatewayCancelFirstTriedKey: "2026-12-04T19:25:00Z"})
+	if !ok || at.Day() != 4 {
+		t.Errorf("at=%v ok=%v", at, ok)
+	}
+}
+
+func TestCancelStaleAfterTheFirstTry(t *testing.T) {
+	now := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+	md := map[string]any{GatewayCancelFirstTriedKey: now.Add(-CancelStaleAfter).Format(time.RFC3339)}
+	if _, stale := CancelStale(md, now); !stale {
+		t.Error("CancelStaleAfter after the first try is stale")
+	}
+	if _, stale := CancelStale(md, now.Add(-time.Minute)); stale {
+		t.Error("not yet stale")
+	}
+	if _, stale := CancelStale(nil, now); stale {
+		t.Error("never tried is not stale")
 	}
 }

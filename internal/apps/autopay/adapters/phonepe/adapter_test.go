@@ -348,3 +348,20 @@ func TestCancelMandateTreatsAnAlreadyEndedSubscriptionAsDone(t *testing.T) {
 		t.Fatalf("a 5xx stays transient, got %v", err)
 	}
 }
+
+// A cancel or revoke PhonePe has not finished is reported as in progress, so the core keeps the mandate flagged until it is.
+func TestAMandatePhonePeIsStillCancellingIsReportedAsInProgress(t *testing.T) {
+	for state, inProgress := range map[string]bool{
+		pkgphonepe.SubscriptionCancelInProgress: true, pkgphonepe.SubscriptionRevokeInProgress: true,
+		pkgphonepe.SubscriptionCancelled: false, pkgphonepe.SubscriptionActive: false,
+	} {
+		a := newAdapter(t, &stub{subscr: func() (*pkgphonepe.Subscription, error) { return &pkgphonepe.Subscription{State: state}, nil }})
+		st, err := a.FetchMandateStatus(context.Background(), gateway.MandateRef{MerchantAutopayID: "ap_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CancelInProgress != inProgress {
+			t.Errorf("%s: CancelInProgress = %v, want %v", state, st.CancelInProgress, inProgress)
+		}
+	}
+}

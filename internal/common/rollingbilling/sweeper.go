@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"go-backend/internal/common/parallel"
 
@@ -32,6 +33,52 @@ func SummarizeHealed(healed map[StaleKind]int) (total int, text string) {
 	return total, strings.Join(parts, "; ")
 }
 
+// HealProgress describes how far a row has got: its latest billing cycle and that cycle's number of attempts. A reschedule that
+// worked changes it.
+func HealProgress(cycleNumber, attempts int) string {
+	return fmt.Sprintf("%d:%d", cycleNumber, attempts)
+}
+
+// HealsWithoutProgress is how many times the sweeper has already rescheduled the row while it stood at this progress, read from
+// the row's metadata: zero when it has moved on since, was never rescheduled, or the last time is more than SweeperHealMemory ago.
+func HealsWithoutProgress(metadata map[string]any, progress string, now time.Time) int {
+	mark, _ := metadata[SweeperMarkKey].(map[string]any)
+	if mark == nil || mark["progress"] != progress {
+		return 0
+	}
+	at, _ := mark["at"].(string)
+	if last, err := time.Parse(time.RFC3339, at); err != nil || now.Sub(last) >= SweeperHealMemory {
+		return 0
+	}
+	switch n := mark["heals"].(type) {
+	case float64: // read back from the database
+		return int(n)
+	case int:
+		return n
+	}
+	return 0
+}
+
+// HealMark is the value to store under SweeperMarkKey after rescheduling a row, at the time now, for the heals-th time at this
+// progress.
+func HealMark(progress string, heals int, now time.Time) map[string]any {
+	return map[string]any{"progress": progress, "heals": heals, "at": now.UTC().Format(time.RFC3339)}
+}
+
+// CancelFirstTried reads GatewayCancelFirstTriedKey from a row's metadata.
+func CancelFirstTried(metadata map[string]any) (time.Time, bool) {
+	v, _ := metadata[GatewayCancelFirstTriedKey].(string)
+	t, err := time.Parse(time.RFC3339, v)
+	return t, err == nil
+}
+
+// CancelStale reports whether a flagged mandate has gone unconfirmed for CancelStaleAfter since its first cancel try, and when
+// that try was.
+func CancelStale(metadata map[string]any, now time.Time) (first time.Time, stale bool) {
+	first, tried := CancelFirstTried(metadata)
+	return first, tried && now.Sub(first) >= CancelStaleAfter
+}
+
 // SweepOutcome is what the sweeper did with one stale candidate.
 type SweepOutcome int
 
@@ -48,6 +95,10 @@ const (
 	// SweepMovedOn: the row was not stale after all by the time it was looked at (a webhook or a cron moved it between the query
 	// and the update, or its debit is still with the bank). A normal race, nothing to do and nothing to report.
 	SweepMovedOn
+	// SweepCapped: left alone because rescheduling it keeps producing nothing (SweeperMaxHealsWithoutProgress). The caller must
+	// decide this WITHOUT calling the gateway. Reported like a skipped row, but it does not use up the run's examination budget: such rows stay candidates and sort among the oldest, so
+	// enough of them would otherwise stop the sweeper from ever reaching the rows behind them.
+	SweepCapped
 )
 
 // sweepPageSize is how many candidates the sweeper loads and checks at a time.
@@ -77,7 +128,7 @@ func (r SweepReport) Message(who string, batch int) string {
 	if summary != "" {
 		msg += " (" + summary + ")"
 	}
-	msg += fmt.Sprintf(", %d had their real status applied (paused / cancelled / expired at the gateway, or a payment we had missed), %d skipped (the gateway could not be asked or its state is not usable: look at them)", r.Synced, r.Skipped)
+	msg += fmt.Sprintf(", %d had their real status applied (paused / cancelled / expired at the gateway, or a payment we had missed), %d skipped (the gateway could not be asked, its state is not usable, or rescheduling them keeps producing nothing: look at them)", r.Synced, r.Skipped)
 	if len(r.SkippedIDs) > 0 {
 		shown := r.SkippedIDs[:min(len(r.SkippedIDs), maxSkippedIDsInMessage)]
 		ids := make([]string, len(shown))
@@ -116,7 +167,7 @@ func (r SweepReport) NeedsAlert() bool {
 func Sweep[T any](batch int, find func(limit int, excluding []uuid.UUID) ([]T, error), idOf func(T) uuid.UUID, heal func(T) (StaleKind, SweepOutcome), name string) (SweepReport, error) {
 	rep := SweepReport{Healed: map[StaleKind]int{}}
 	var looked []uuid.UUID // the ids already examined in this run: left out of every later page
-	healed, maxExamined := 0, batch*SweeperExamineFactor
+	healed, capped, maxExamined := 0, 0, batch*SweeperExamineFactor
 	for healed < batch && rep.Examined < maxExamined {
 		limit := min(sweepPageSize, batch-healed, maxExamined-rep.Examined)
 		page, err := find(limit, looked)
@@ -143,6 +194,10 @@ func Sweep[T any](batch int, find func(limit int, excluding []uuid.UUID) ([]T, e
 					rep.Synced++
 				case SweepMovedOn:
 					rep.MovedOn++
+				case SweepCapped:
+					capped++
+					rep.Skipped++
+					rep.SkippedIDs = append(rep.SkippedIDs, idOf(c))
 				default:
 					rep.Skipped++
 					rep.SkippedIDs = append(rep.SkippedIDs, idOf(c))
@@ -151,7 +206,8 @@ func Sweep[T any](batch int, find func(limit int, excluding []uuid.UUID) ([]T, e
 			kind, outcome = heal(c)
 			return nil
 		}, name)
-		rep.Examined += len(page)
+		rep.Examined += len(page) - capped
+		capped = 0
 	}
 	// stopped at a limit: is anything still waiting?
 	more, err := find(1, looked)

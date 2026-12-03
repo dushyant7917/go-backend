@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,7 +44,10 @@ import (
 //
 //  2. CancelRetiredTokens: a recurring payment we retired ourselves (the ladder ran out) still has a live Razorpay token,
 //     which bills the gateway's maintenance fee. failCycleAndExpire flags it (metadata.gateway_cancel_pending) and this step
-//     cancels the token, like autopay does.
+//     cancels the token, like autopay does, keeping the flag until the token is confirmed dead.
+//
+// A payment the sweeper has rescheduled rollingbilling.SweeperMaxHealsWithoutProgress times without anything coming of it
+// (metadata.sweeper_healed) is not rescheduled again for rollingbilling.SweeperHealMemory, only reported.
 
 // staleScheduleBatch is the most payments healed (or tokens cancelled) per run (a variable so tests can lower it).
 var staleScheduleBatch = rollingbilling.SweeperBatchSize
@@ -180,6 +185,21 @@ func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, 
 		return "", rollingbilling.SweepSkipped
 	}
 
+	// 0. stop rescheduling a payment whose earlier reschedules produced nothing (no new cycle, no new attempt): something about
+	// it makes its billing fail every time, so it is only reported (see rollingbilling.SweeperMaxHealsWithoutProgress). Decided
+	// from the database alone, before any Razorpay call: capped rows do not use up the run's examination budget, so they must
+	// not cost gateway calls either.
+	roundSoFar, err := s.repo.FindPaymentAttemptsByBillingCycle(bc.ID)
+	if err != nil {
+		return "", rollingbilling.SweepSkipped
+	}
+	progress := rollingbilling.HealProgress(bc.CycleNumber, len(roundSoFar))
+	heals := rollingbilling.HealsWithoutProgress(rp.Metadata, progress, time.Now().UTC())
+	if heals >= rollingbilling.SweeperMaxHealsWithoutProgress {
+		fmt.Printf("[%s] recurring_payment %s was rescheduled %d times and still produced nothing: not rescheduling it again\n", name, rp.ID, heals)
+		return "", rollingbilling.SweepCapped
+	}
+
 	// 1. the token: a stale schedule can simply be a webhook we missed, so ask Razorpay. A paused / cancelled / expired token is
 	// applied locally and NOT healed; one we cannot check, or whose status we do not act on, is skipped (and alerted on)
 	switch s.syncTokenStatus(&rp, bc) {
@@ -236,6 +256,13 @@ func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, 
 		}
 	}
 
+	healed := func(kind rollingbilling.StaleKind) (rollingbilling.StaleKind, rollingbilling.SweepOutcome) {
+		if err := s.repo.MergeRecurringPaymentMetadata(rp.ID, map[string]any{rollingbilling.SweeperMarkKey: rollingbilling.HealMark(progress, heals+1, time.Now())}); err != nil {
+			fmt.Printf("[%s] cannot record that %s was rescheduled: %v\n", name, rp.ID, err)
+		}
+		return kind, rollingbilling.SweepHealed
+	}
+
 	// 3. heal with an atomic "only while still stale" update, so a webhook or cron that moved it in the meantime wins
 	now := time.Now().UTC()
 	if bc.Status == models.BillingCycleStatusPending {
@@ -246,7 +273,7 @@ func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, 
 		if !moved { // a webhook or cron moved it first
 			return "", rollingbilling.SweepMovedOn
 		}
-		return rollingbilling.StaleH2, rollingbilling.SweepHealed
+		return healed(rollingbilling.StaleH2)
 	}
 	moved, err := s.repo.SetNextChargeAtIfStale(rp.ID, now, windowStart)
 	if err != nil {
@@ -256,17 +283,34 @@ func (s *recurringPaymentService) healStaleSchedule(rp models.RecurringPayment, 
 		return "", rollingbilling.SweepMovedOn
 	}
 	if bc.Status != models.BillingCycleStatusPaid {
-		return rollingbilling.StaleH3, rollingbilling.SweepHealed
+		return healed(rollingbilling.StaleH3)
 	}
-	return rollingbilling.StaleH1, rollingbilling.SweepHealed
+	return healed(rollingbilling.StaleH1)
 }
 
 // ==================== 2. cancel the Razorpay token of a payment we retired ====================
 
+// maxCancelProblemsInAlert bounds how many tokens a cancellation alert names.
+const maxCancelProblemsInAlert = 10
+
+// cancelResult is what one night's work on one flagged token came to.
+type cancelResult struct {
+	outcome string // cancelCleared, cancelWaiting or cancelRejected
+	detail  string // why it is not cleared: the token's status and / or Razorpay's error
+}
+
+const (
+	cancelCleared  = "cleared"  // confirmed dead at Razorpay (or there is nothing to cancel): the flag is gone
+	cancelWaiting  = "waiting"  // not confirmed dead yet (accepted, in progress, or a temporary failure): try again next run
+	cancelRejected = "rejected" // Razorpay refused: a person must look
+)
+
 // CancelRetiredTokens cancels, at Razorpay, the tokens of recurring payments we retired ourselves (flagged
-// metadata.gateway_cancel_pending). Success, "already cancelled / rejected / expired" and a payment with no token to
-// cancel clear the flag; a transient failure keeps it for the next night; a definite rejection keeps it and alerts Sentry
-// (cancel it by hand in the Razorpay dashboard: the next run then finds it already gone and clears the flag).
+// metadata.gateway_cancel_pending). The flag is cleared only once the token is CONFIRMED dead (a fetch shows it cancelled,
+// expired or rejected): an accepted cancel can still fail later at the customer's bank, and "already gone" answers have been
+// wrong. Until then it is cancelled again each run. Sentry is told, with the token's status and Razorpay's error, about every
+// refusal and about tokens still not dead rollingbilling.CancelStaleAfter after the first try (look at those in the Razorpay
+// dashboard; once one is cancelled there, the next run confirms it and clears the flag).
 func (s *recurringPaymentService) CancelRetiredTokens() error {
 	name := "CancelRetiredTokens"
 	rps, err := s.repo.FindRecurringPaymentsPendingTokenCancel(staleScheduleBatch)
@@ -276,64 +320,124 @@ func (s *recurringPaymentService) CancelRetiredTokens() error {
 	if len(rps) == 0 {
 		return nil
 	}
+	now := time.Now().UTC()
 	var mu sync.Mutex
-	cancelled, kept, rejected := 0, 0, 0
+	counts := map[string]int{}
+	var problems []string
 	parallel.ForEach(rps, func(rp models.RecurringPayment) error {
-		outcome := s.cancelRetiredToken(rp)
+		res := s.cancelRetiredToken(rp)
+		stale := false
+		if res.outcome != cancelCleared {
+			tried := map[string]any{rollingbilling.GatewayCancelLastTriedKey: now.Format(time.RFC3339)}
+			if _, ok := rollingbilling.CancelFirstTried(rp.Metadata); !ok {
+				tried[rollingbilling.GatewayCancelFirstTriedKey] = now.Format(time.RFC3339)
+			}
+			if err := s.repo.MergeRecurringPaymentMetadata(rp.ID, tried); err != nil {
+				fmt.Printf("[%s] recurring_payment %s: cannot record the cancel try: %v\n", name, rp.ID, err)
+			}
+			_, stale = rollingbilling.CancelStale(rp.Metadata, now)
+			fmt.Printf("[%s] recurring_payment %s: not cancelled (%s): %s\n", name, rp.ID, res.outcome, res.detail)
+		}
 		mu.Lock()
 		defer mu.Unlock()
-		switch outcome {
-		case "cleared":
-			cancelled++
-		case "rejected":
-			rejected++
-		default:
-			kept++
+		counts[res.outcome]++
+		if res.outcome == cancelRejected || stale {
+			problems = append(problems, fmt.Sprintf("payment %s: %s", rp.ID, res.detail))
 		}
 		return nil
 	}, name)
-	msg := fmt.Sprintf("[recurring_payment] token cancellation: %d cleared, %d kept for the next run, %d rejected by Razorpay", cancelled, kept, rejected)
+
+	msg := fmt.Sprintf("[recurring_payment] token cancellation: %d confirmed cancelled, %d waiting for the next run, %d rejected by Razorpay", counts[cancelCleared], counts[cancelWaiting], counts[cancelRejected])
 	fmt.Println(msg)
-	if rejected > 0 {
-		sentry.CaptureMessage(msg + ": cancel those tokens by hand in the Razorpay dashboard")
+	if len(problems) > 0 {
+		sort.Strings(problems)
+		if len(problems) > maxCancelProblemsInAlert {
+			problems = append(problems[:maxCancelProblemsInAlert], fmt.Sprintf("and %d more", len(problems)-maxCancelProblemsInAlert))
+		}
+		sentry.CaptureMessage(msg + "; check these in the Razorpay dashboard (cancel by hand where it lets you): " + strings.Join(problems, " | "))
 	}
 	return nil
 }
 
-// cancelRetiredToken returns "cleared", "kept" (try again tomorrow) or "rejected" (Razorpay refused: a human must look).
-func (s *recurringPaymentService) cancelRetiredToken(rp models.RecurringPayment) string {
-	name := "CancelRetiredTokens"
+// deadTokenStatus reports a token status at which nothing is left to cancel.
+func deadTokenStatus(status string) bool {
+	switch strings.ToLower(status) {
+	case "cancelled", "expired", "rejected":
+		return true
+	}
+	return false
+}
+
+// cancelRetiredToken confirms or cancels one flagged token.
+func (s *recurringPaymentService) cancelRetiredToken(rp models.RecurringPayment) cancelResult {
 	if rp.TokenID == nil || *rp.TokenID == "" || rp.RazorpayCustomerID == nil || *rp.RazorpayCustomerID == "" {
 		return s.clearCancelFlag(rp, "no token to cancel")
 	}
 	client, err := s.tokenClient(rp.AppName)
 	if err != nil {
-		fmt.Printf("[%s] %v\n", name, err)
-		return "kept"
+		return cancelResult{cancelWaiting, err.Error()}
 	}
+	status := func() (string, error) {
+		tok, err := retryTokenCall(func() (*pkgrazorpay.Token, error) {
+			waitForRateLimit(s.paymentLimiter)
+			return client.FetchToken(context.Background(), *rp.RazorpayCustomerID, *rp.TokenID)
+		})
+		if err != nil {
+			return "", err
+		}
+		return strings.ToLower(tok.Status), nil
+	}
+
+	before, fetchErr := status()
+	if fetchErr == nil {
+		if deadTokenStatus(before) {
+			return s.clearCancelFlag(rp, "confirmed "+before+" at Razorpay")
+		}
+		if before == "cancellation_initiated" {
+			return cancelResult{cancelWaiting, "Razorpay is still cancelling it (token status " + before + ")"}
+		}
+	}
+
 	_, err = retryTokenCall(func() (string, error) {
 		waitForRateLimit(s.paymentLimiter)
 		return client.CancelToken(context.Background(), *rp.RazorpayCustomerID, *rp.TokenID)
 	})
-	switch {
-	case err == nil:
-		return s.clearCancelFlag(rp, "cancelled at Razorpay")
-	case tokenAlreadyGone(err):
-		return s.clearCancelFlag(rp, "already gone at Razorpay")
-	case transientTokenError(err):
-		fmt.Printf("[%s] recurring_payment %s: cancel failed, will retry tomorrow: %v\n", name, rp.ID, err)
-		return "kept"
-	default:
-		fmt.Printf("[%s] recurring_payment %s: Razorpay refused to cancel the token: %v\n", name, rp.ID, err)
-		return "rejected"
+	if err != nil {
+		switch {
+		case fetchErr != nil && tokenAlreadyGone(err):
+			// the token could not be read and Razorpay says there is nothing in a cancellable state. After a temporary read failure
+			// that is not enough: keep the flag, without calling it a refusal, and let the next run read the token
+			if transientTokenError(fetchErr) {
+				return cancelResult{cancelWaiting, "Razorpay says there is nothing to cancel but the token could not be read just now"}
+			}
+			// Razorpay will not show us the token at all (a definite refusal, not an outage)
+			return s.clearCancelFlag(rp, "already gone at Razorpay")
+		case transientTokenError(err):
+			return cancelResult{cancelWaiting, "cancel failed, temporary: " + err.Error()}
+		default:
+			return cancelResult{cancelRejected, fmt.Sprintf("token status %s, Razorpay refused the cancel: %v", knownStatus(before, fetchErr), err)}
+		}
 	}
+
+	// accepted: clear only if Razorpay already shows it dead, else the next run looks again
+	after, err := status()
+	if err == nil && deadTokenStatus(after) {
+		return s.clearCancelFlag(rp, "cancelled at Razorpay")
+	}
+	return cancelResult{cancelWaiting, "cancel accepted, token status " + knownStatus(after, err)}
 }
 
-func (s *recurringPaymentService) clearCancelFlag(rp models.RecurringPayment, why string) string {
+func knownStatus(status string, fetchErr error) string {
+	if fetchErr != nil {
+		return "unknown (" + fetchErr.Error() + ")"
+	}
+	return status
+}
+
+func (s *recurringPaymentService) clearCancelFlag(rp models.RecurringPayment, why string) cancelResult {
 	if err := s.repo.ClearGatewayCancelPending(rp.ID); err != nil {
-		fmt.Printf("[CancelRetiredTokens] recurring_payment %s: %s, but the flag could not be cleared: %v\n", rp.ID, why, err)
-		return "kept"
+		return cancelResult{cancelWaiting, fmt.Sprintf("%s, but the flag could not be cleared: %v", why, err)}
 	}
 	fmt.Printf("[CancelRetiredTokens] recurring_payment %s: %s\n", rp.ID, why)
-	return "cleared"
+	return cancelResult{outcome: cancelCleared}
 }
