@@ -63,7 +63,7 @@ const (
 	// OldStackAccessGrace is the slack the subscription-status check keeps past access_valid_until in the OLD Razorpay stack
 	// (autopay has none). Its cycle 0 (the trial, or the first paid period) deliberately ends this long BEFORE the first billing
 	// date (createAuthorizationDBRecords), so the access it grants, which is that end, would be a day short of what the
-	// customer paid for. The win-back push query uses the same value, so "has access" means the same thing in both places.
+	// customer paid for.
 	OldStackAccessGrace = 24 * time.Hour
 
 	// ActiveMandateAccessWindow is how long past access_valid_until a user whose recurring mandate is still ACTIVE keeps access

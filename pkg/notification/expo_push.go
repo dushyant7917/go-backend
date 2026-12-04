@@ -26,6 +26,9 @@ type ExpoMessage struct {
 	// Image is supported on Android natively
 	// For iOS, requires Notification Service Extension to download and display the image
 	Image string `json:"image,omitempty"`
+	// ChannelID is the Android notification channel to show the message on (ignored by iOS). The app must have created the
+	// channel on the device, otherwise Android does not display the notification.
+	ChannelID string `json:"channelId,omitempty"`
 }
 
 // ExpoResponse represents the response from Expo Push API
@@ -52,19 +55,6 @@ func NewExpoPushClient() *ExpoPushClient {
 			Timeout: 30 * time.Second,
 		},
 	}
-}
-
-// SendNotification sends a single push notification
-func (c *ExpoPushClient) SendNotification(message ExpoMessage) error {
-	messages := []ExpoMessage{message}
-	results, err := c.SendBatch(messages)
-	if err != nil {
-		return err
-	}
-	if len(results) > 0 && results[0] != nil {
-		return results[0]
-	}
-	return nil
 }
 
 // SendBatch sends multiple push notifications in a single request

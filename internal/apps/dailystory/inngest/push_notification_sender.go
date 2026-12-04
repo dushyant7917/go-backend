@@ -17,6 +17,9 @@ const (
 	senderFunctionID           = "dailystory-notification-sender"
 
 	DefaultLanguage = "hi"
+
+	// notificationChannelID is the Android notification channel for these pushes
+	notificationChannelID = "breaking_news"
 )
 
 // NotificationMessages holds localized push notification templates by language code.
@@ -90,12 +93,13 @@ func sendBatch(pushClient *notification.ExpoPushClient, data BatchNotificationEv
 			tmpl = NotificationMessages[DefaultLanguage]
 		}
 		messages = append(messages, notification.ExpoMessage{
-			To:       token,
-			Title:    tmpl.Title,
-			Body:     tmpl.Body,
-			Data:     map[string]interface{}{"title": tmpl.Title, "body": tmpl.Body},
-			Sound:    "default",
-			Priority: "high",
+			To:        token,
+			Title:     tmpl.Title,
+			Body:      tmpl.Body,
+			Data:      map[string]interface{}{"title": tmpl.Title, "body": tmpl.Body},
+			Sound:     "default",
+			Priority:  "high",
+			ChannelID: notificationChannelID,
 		})
 	}
 

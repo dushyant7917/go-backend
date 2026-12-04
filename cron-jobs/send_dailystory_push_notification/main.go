@@ -21,14 +21,16 @@ const (
 	targetAppName = "DailyStoryApp"
 	batchSize     = 10
 
-	// Eligibility windows (in days)
-	newUserWindowDays          = 7 // users created within this window with no active subscription
-	lapsedSubscriberWindowDays = 7 // users with a non-active recurring mandate (cancelled, expired, paused, ...) whose access ended within this window and who have none now
+	// Eligibility window (in days)
+	newUserWindowDays = 7 // users created within this window with no active recurring payment
 
 	// Notification delivery window: now+1h – 9pm IST (3:30pm UTC)
 	windowEndHourUTC   = 15
 	windowEndMinuteUTC = 30
 )
+
+// ist is for showing times in logs; scheduling itself stays in UTC
+var ist = time.FixedZone("IST", 19800)
 
 // userMessage pairs a push token with its localized notification message
 type userMessage struct {
@@ -145,7 +147,7 @@ func main() {
 
 	userRepo := repository.NewUserRepository(db)
 
-	users, err := userRepo.FindUsersEligibleForPushNotification(targetAppName, newUserWindowDays, lapsedSubscriberWindowDays)
+	users, err := userRepo.FindUsersEligibleForPushNotification(targetAppName, newUserWindowDays)
 	if err != nil {
 		log.Fatalf("[%s] ✗ Failed to find eligible users: %v\n", timestamp, err)
 	}
@@ -167,8 +169,8 @@ func main() {
 	batchTimes := scheduleBatchTimes(numBatches, time.Now())
 	log.Printf("[%s] %d batches scheduled from %s to %s (IST)\n",
 		timestamp, numBatches,
-		batchTimes[0].Format("15:04"),
-		batchTimes[len(batchTimes)-1].Format("15:04"),
+		batchTimes[0].In(ist).Format("15:04"),
+		batchTimes[len(batchTimes)-1].In(ist).Format("15:04"),
 	)
 
 	events := buildBatchEvents(msgs, batchTimes)
@@ -188,7 +190,7 @@ func main() {
 	log.Printf("[%s] ✓ Scheduled %d batch events via Inngest\n", timestamp, len(ids))
 	for i, id := range ids {
 		log.Printf("[%s]   batch %d → event id %s (scheduled at %s IST)\n",
-			timestamp, i, id, batchTimes[i].Format("15:04"))
+			timestamp, i, id, batchTimes[i].In(ist).Format("15:04"))
 	}
 
 	os.Exit(0)
