@@ -11,6 +11,7 @@ import (
 	"go-backend/internal/apps/autopay/models"
 	"go-backend/internal/apps/autopay/ratelimit"
 	userModels "go-backend/internal/apps/user/models"
+	"go-backend/internal/common/paymentanalytics"
 	"go-backend/pkg/utils"
 
 	"github.com/google/uuid"
@@ -40,6 +41,8 @@ type CreateRequest struct {
 	OneTimeKind string // gateway.OneTimePaymentKindOrder | gateway.OneTimePaymentKindPaymentLink; defaults to order
 
 	ReturnURL string
+
+	ClientIP string // the IP of the checkout request, saved for the Meta events of this payment
 }
 
 // CreateResult is what the client app needs to complete the payment.
@@ -175,6 +178,7 @@ func (s *Service) createRecurring(ctx context.Context, rg *ResolvedGateway, user
 		Status: models.MandateStatusAwaitingAuthorization, MaxDebitAmount: req.MaxDebitAmount, Currency: req.Currency,
 		BillingFrequency: req.BillingFrequency, StartAt: &start, EndAt: &endAt, Metadata: utils.Metadata{},
 	}
+	paymentanalytics.SaveClientIP(mandate.Metadata, req.ClientIP)
 	cycle := &models.AutopayBillingCycle{
 		ID: uuid.New(), AutopayMandateID: mandateID, CycleNumber: 0, StartAt: now, EndAt: &start, Amount: req.AuthorizationAmount, // cycle 0 runs until cycle 1 starts
 		Status: models.BillingCycleStatusAwaitingPayment, Metadata: utils.Metadata{},
@@ -228,6 +232,7 @@ func (s *Service) createOneTime(ctx context.Context, rg *ResolvedGateway, user *
 		MerchantAutopayID: merchantID, Status: models.MandateStatusAwaitingAuthorization, MaxDebitAmount: req.Amount, Currency: req.Currency,
 		BillingFrequency: req.BillingFrequency, StartAt: &start, EndAt: &end, Metadata: utils.Metadata{"one_time_kind": kind},
 	}
+	paymentanalytics.SaveClientIP(mandate.Metadata, req.ClientIP)
 	cycle := &models.AutopayBillingCycle{
 		ID: cycleID, AutopayMandateID: mandateID, CycleNumber: 0, StartAt: start, EndAt: &end, Amount: req.Amount,
 		Status: models.BillingCycleStatusAwaitingPayment, Metadata: utils.Metadata{},

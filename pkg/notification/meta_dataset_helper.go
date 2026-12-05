@@ -6,54 +6,41 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"go-backend/pkg/utils"
 )
 
-// HashPhone hashes a phone number with SHA256 for Meta Conversions API
-// Meta requires phone numbers in E.164 format (with country code, no spaces/dashes)
-// Example: +919876543210
+var nonDigits = regexp.MustCompile(`\D`)
+
+// HashPhone hashes a phone number with SHA256 for Meta Conversions API (empty when there is no usable number).
 func HashPhone(phone string) string {
-	if phone == "" {
+	normalized := NormalizePhone(phone)
+	if normalized == "" {
 		return ""
 	}
 
-	formatted := FormatPhoneE164(phone)
-	if formatted == "" {
-		return ""
-	}
-
-	hash := sha256.Sum256([]byte(formatted))
+	hash := sha256.Sum256([]byte(normalized))
 	return hex.EncodeToString(hash[:])
 }
 
-// FormatPhoneE164 formats a phone number into E.164 with default country code +91 (India)
-// If the number already starts with + and digits, it's returned as-is
-func FormatPhoneE164(phone string) string {
+// NormalizePhone returns the form Meta wants hashed: digits only (no "+", spaces or leading zeros) with the country
+// code exactly once, e.g. 919876543210. A number starting with "+" already has its country code; without it, a
+// 10 digit number is taken to be Indian, anything longer to carry its country code already, and anything shorter is
+// unusable (its country is unknown).
+func NormalizePhone(phone string) string {
 	phone = strings.TrimSpace(phone)
-	if phone == "" {
+	digits := strings.TrimLeft(nonDigits.ReplaceAllString(phone, ""), "0")
+	hasCountryCode := strings.HasPrefix(phone, "+")
+	if len(digits) < 8 || (!hasCountryCode && len(digits) < 10) {
+		if phone != "" {
+			fmt.Println("[Meta Dataset] Invalid phone number, sending the event without it")
+		}
 		return ""
 	}
-
-	// Already in E.164 format
-	matched, _ := regexp.MatchString(`^\+[1-9]\d{7,14}$`, phone)
-	if matched {
-		return phone
+	if !hasCountryCode && len(digits) == 10 {
+		return utils.IndiaCountryCode + digits
 	}
-
-	// Remove any non-digit characters
-	replacer := regexp.MustCompile(`\D`)
-	digits := replacer.ReplaceAllString(phone, "")
-
-	if len(digits) < 8 {
-		fmt.Printf("[Meta Dataset] Invalid phone number for hashing: %s\n", phone)
-		return ""
-	}
-
-	// Assume default country code +91 if no country code is present
-	if strings.HasPrefix(digits, "0") {
-		digits = strings.TrimLeft(digits, "0")
-	}
-
-	return "+91" + digits
+	return digits
 }
 
 // GenerateEventID generates a deterministic event_id for deduplication using a source ID and timestamp

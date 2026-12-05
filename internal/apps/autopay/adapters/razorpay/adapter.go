@@ -77,7 +77,7 @@ func (a *Adapter) Capabilities() gateway.Capabilities {
 
 // contact is the customer phone in the international format Razorpay expects.
 func contact(u gateway.UserInfo) string {
-	return "+" + strings.TrimPrefix(u.CountryCode, "+") + u.Phone
+	return utils.E164Phone(u.CountryCode, u.Phone)
 }
 
 func requireCustomer(u gateway.UserInfo) error {

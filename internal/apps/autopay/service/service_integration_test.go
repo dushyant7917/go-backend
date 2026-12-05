@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"go-backend/internal/common/paymentanalytics"
 	"go-backend/internal/common/rollingbilling"
 	"net/http"
 	"os"
@@ -1370,5 +1371,30 @@ func TestNothingToCancelOnAMandateTheGatewayWillNotShowClearsTheFlag(t *testing.
 	}
 	if h.mandate(id).GatewayCancelPending() {
 		t.Fatal("there is nothing more to learn about this mandate: the flag must be cleared")
+	}
+}
+
+// The Meta events are sent from webhooks and crons, so the checkout IP must still be on the mandate after the later
+// updates.
+func TestTheCheckoutIPStaysOnTheMandate(t *testing.T) {
+	h := newHarness(t)
+	for _, req := range []CreateRequest{
+		{PaymentType: models.PaymentTypeRecurring, AuthorizationAmount: 100, MaxDebitAmount: 29900, StartAt: h.now().Add(72 * time.Hour)},
+		{PaymentType: models.PaymentTypeOneTime, Amount: 9900},
+	} {
+		req.UserID, req.AppName, req.Gateway, req.BillingFrequency, req.ClientIP = h.user.ID, h.cfg.AppName, "test", "monthly", "49.36.10.5"
+		res, err := h.svc.Create(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.gw.authStatus = func(gateway.MandateRef) (*gateway.MandateAuthorizationStatus, error) {
+			return &gateway.MandateAuthorizationStatus{State: gateway.AuthorizationSucceeded, GatewayPaymentID: "pay_ip_" + uuid.NewString()}, nil
+		}
+		if _, err := h.svc.Verify(context.Background(), res.AutopayMandateID); err != nil {
+			t.Fatal(err)
+		}
+		if got := paymentanalytics.ClientIP(h.mandate(res.AutopayMandateID).Metadata); got != "49.36.10.5" {
+			t.Fatalf("%s: saved IP = %q", req.PaymentType, got)
+		}
 	}
 }

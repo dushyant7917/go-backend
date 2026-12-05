@@ -97,6 +97,8 @@ func (a *Adapter) CreateMandateAuthorization(ctx context.Context, req gateway.Ma
 	if req.User.Email == "" || req.User.Phone == "" {
 		return nil, adapterutil.Rejected("customer_details_missing", "user email and phone are required by Cashfree")
 	}
+	// Cashfree's customer_phone (here and for one-time payments) is the national number as stored (10 digits for India),
+	// without the country code that Razorpay wants.
 	sub, err := a.client.CreateSubscription(ctx, pkgcashfree.CreateSubscriptionParams{
 		SubscriptionID: req.MerchantAutopayID, PlanName: utils.Truncate(a.cfg.AppName+" mandate", 40),
 		MaxAmountPaise: req.MaxDebitAmount, AuthorizationAmountPaise: req.AuthorizationAmount,

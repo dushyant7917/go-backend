@@ -36,6 +36,8 @@ func (h *RecurringPaymentHandler) CreateAuthorizationOrder(c *gin.Context) {
 	log.Printf("[CreateAuthorizationOrder] Request: user_id=%s, app_name=%s, amount=%d, start_at=%s",
 		req.UserID, req.AppName, req.AuthorizationAmount, req.StartAt.Format("2006-01-02"))
 
+	req.ClientIP = c.ClientIP()
+
 	response, err := h.service.CreateAuthorizationOrder(req)
 	if err != nil {
 		log.Printf("[CreateAuthorizationOrder] Service error: %v", err)
@@ -58,6 +60,8 @@ func (h *RecurringPaymentHandler) CreateRegistrationLink(c *gin.Context) {
 
 	log.Printf("[CreateRegistrationLink] Request: user_id=%s, app_name=%s, amount=%d, start_at=%s",
 		req.UserID, req.AppName, req.AuthorizationAmount, req.StartAt.Format("2006-01-02"))
+
+	req.ClientIP = c.ClientIP()
 
 	response, err := h.service.CreateRegistrationLink(req)
 	if err != nil {
@@ -178,6 +182,8 @@ func (h *RecurringPaymentHandler) CreateOneTimePaymentOrder(c *gin.Context) {
 	log.Printf("[CreateOneTimePaymentOrder] Request: user_id=%s, app_name=%s, amount=%d, start_at=%s",
 		req.UserID, req.AppName, req.Amount, req.StartAt.Format("2006-01-02"))
 
+	req.ClientIP = c.ClientIP()
+
 	response, err := h.service.CreateOneTimePaymentOrder(req)
 	if err != nil {
 		log.Printf("[CreateOneTimePaymentOrder] Service error: %v", err)
@@ -200,6 +206,8 @@ func (h *RecurringPaymentHandler) CreateOneTimePaymentLink(c *gin.Context) {
 
 	log.Printf("[CreateOneTimePaymentLink] Request: user_id=%s, app_name=%s, amount=%d, start_at=%s",
 		req.UserID, req.AppName, req.Amount, req.StartAt.Format("2006-01-02"))
+
+	req.ClientIP = c.ClientIP()
 
 	response, err := h.service.CreateOneTimePaymentLink(req)
 	if err != nil {

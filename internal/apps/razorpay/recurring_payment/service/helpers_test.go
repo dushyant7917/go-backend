@@ -21,6 +21,9 @@ func TestUserContact(t *testing.T) {
 	if err != nil || email != "a@b.com" || contact != "+919876543210" {
 		t.Fatalf("got (%q, %q, %v)", email, contact, err)
 	}
+	if _, contact, err = userContact(&userModels.User{Email: ptr("a@b.com"), CountryCode: ptr("+91"), Phone: ptr("9876543210")}); err != nil || contact != "+919876543210" {
+		t.Fatalf("a country code stored with + gives (%q, %v)", contact, err)
+	}
 	for _, c := range []struct {
 		name string
 		user *userModels.User

@@ -86,17 +86,17 @@ func (p *analyticsPublisher) async(fn func()) {
 }
 
 func (p *analyticsPublisher) AuthorizationCompleted(m *models.AutopayMandate, a *models.AutopayChargeAttempt, user *userModels.User) {
-	mc, amount := *m, a.Amount
+	mc, amount, clientIP := *m, a.Amount, paymentanalytics.ClientIP(m.Metadata) // read now: the copy shares the map
 	p.async(func() {
-		p.registerMetaEvent(&mc, amount, "StartTrial", fmt.Sprintf("%s Recurring Payment", mc.AppName), user)
+		p.registerMetaEvent(&mc, amount, "StartTrial", fmt.Sprintf("%s Recurring Payment", mc.AppName), clientIP, user)
 		p.sendPostHogEvent(paymentanalytics.PostHogEventTrialStarted, &mc, amount, user, nil)
 	})
 }
 
 func (p *analyticsPublisher) Charged(m *models.AutopayMandate, a *models.AutopayChargeAttempt, c *models.AutopayBillingCycle, user *userModels.User) {
-	mc, amount, cycle := *m, a.Amount, c.CycleNumber
+	mc, amount, cycle, clientIP := *m, a.Amount, c.CycleNumber, paymentanalytics.ClientIP(m.Metadata) // read now: the copy shares the map
 	p.async(func() {
-		p.registerMetaEvent(&mc, amount, "Purchase", fmt.Sprintf("%s Recurring Payment - Cycle %d", mc.AppName, cycle), user)
+		p.registerMetaEvent(&mc, amount, "Purchase", fmt.Sprintf("%s Recurring Payment - Cycle %d", mc.AppName, cycle), clientIP, user)
 		p.sendPostHogEvent(paymentanalytics.PostHogEventSubscriptionCharged, &mc, amount, user, nil)
 	})
 }
@@ -135,10 +135,10 @@ func optionalCode(code string) *string {
 }
 
 // registerMetaEvent records a meta_events row (the pixel-dedup anchor) and sends it to Meta CAPI.
-func (p *analyticsPublisher) registerMetaEvent(m *models.AutopayMandate, amount int64, eventName, contentName string, user *userModels.User) {
+func (p *analyticsPublisher) registerMetaEvent(m *models.AutopayMandate, amount int64, eventName, contentName, clientIP string, user *userModels.User) {
 	p.meta.Publish(paymentanalytics.MetaEvent{
 		UserID: m.UserID, AppName: m.AppName, Currency: m.Currency, AmountPaise: amount, Name: eventName, ContentName: contentName,
-		EntityTag: "autopay_mandate_id", EntityID: m.ID.String(),
+		ClientIP: clientIP, EntityTag: "autopay_mandate_id", EntityID: m.ID.String(),
 	}, user)
 }
 

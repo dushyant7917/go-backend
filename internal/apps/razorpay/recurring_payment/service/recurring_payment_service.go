@@ -772,7 +772,7 @@ func userContact(user *userModels.User) (email, contact string, err error) {
 	if user.Phone == nil || *user.Phone == "" {
 		return "", "", errors.New("user phone is required")
 	}
-	return *user.Email, "+" + *user.CountryCode + *user.Phone, nil
+	return *user.Email, utils.E164Phone(*user.CountryCode, *user.Phone), nil
 }
 
 // activeConfig returns the app's Razorpay config for the current environment, failing when it does not exist or is not
@@ -919,6 +919,7 @@ func (s *recurringPaymentService) createAuthorizationDBRecords(
 	for k, v := range rpMetadata {
 		rpMeta[k] = v
 	}
+	paymentanalytics.SaveClientIP(rpMeta, req.ClientIP)
 	recurringPayment := &models.RecurringPayment{
 		UserID:             req.UserID,
 		AppName:            req.AppName,
@@ -2577,6 +2578,7 @@ func metaEventFor(recurringPayment *models.RecurringPayment, amountPaise int64, 
 	return paymentanalytics.MetaEvent{
 		UserID: recurringPayment.UserID, AppName: recurringPayment.AppName, Currency: "INR", AmountPaise: amountPaise,
 		Name: name, ContentName: contentName, EntityTag: "recurring_payment_id", EntityID: recurringPayment.ID.String(),
+		ClientIP: paymentanalytics.ClientIP(recurringPayment.Metadata),
 	}
 }
 
@@ -2727,6 +2729,7 @@ func (s *recurringPaymentService) CreateOneTimePaymentOrder(req models.CreateOne
 		MaxAmount:           req.Amount,
 		StartAt:             req.StartAt,
 		Frequency:           req.Frequency,
+		ClientIP:            req.ClientIP,
 	}
 	recurringPayment, _, _, err := s.createAuthorizationDBRecords(authReq, customerID, &orderID,
 		utils.Metadata{"payment_type": "one_time"}, nil)
@@ -2807,6 +2810,7 @@ func (s *recurringPaymentService) CreateOneTimePaymentLink(req models.CreateOneT
 		MaxAmount:           req.Amount,
 		StartAt:             req.StartAt,
 		Frequency:           req.Frequency,
+		ClientIP:            req.ClientIP,
 	}
 	// orderID is nil — Razorpay creates an internal order only when the user pays.
 	// payment_type and payment_link_id are set atomically in the same transaction.

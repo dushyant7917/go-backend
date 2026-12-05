@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"go-backend/pkg/utils"
@@ -38,9 +39,9 @@ type MetaEventData struct {
 	EventTime    int64  // Unix timestamp
 	UserData     UserData
 	CustomData   CustomData
-	AppData      AppData // App-specific data (sent when action_source=app)
-	EventID      string  // Deduplication ID (optional but recommended)
-	ActionSource string  // Where the event occurred (e.g., "website", "app")
+	AppData      *AppData // App-specific data, nil unless action_source=app
+	EventID      string   // Deduplication ID (optional but recommended)
+	ActionSource string   // Where the event occurred (e.g., "website", "app")
 }
 
 // UserData contains user information for Meta Conversions API
@@ -53,50 +54,58 @@ type UserData struct {
 }
 
 // AppData contains app-specific information for Meta Conversions API events.
-// Meta expects string values "True" or "False" for the tracking fields.
+// Meta expects 1 (enabled) or 0 (disabled) for the tracking fields.
 // extinfo is a device/app metadata array in "a2" format (16 fields).
 type AppData struct {
-	AdvertiserTrackingEnabled  string   `json:"advertiser_tracking_enabled,omitempty"`  // "True" or "False"
-	ApplicationTrackingEnabled string   `json:"application_tracking_enabled,omitempty"` // "True" or "False"
-	ExtInfo                    []string `json:"extinfo,omitempty"`                      // Device/app metadata array
+	AdvertiserTrackingEnabled  int      `json:"advertiser_tracking_enabled"`
+	ApplicationTrackingEnabled int      `json:"application_tracking_enabled"`
+	ExtInfo                    []string `json:"extinfo,omitempty"` // Device/app metadata array
 }
 
 // DefaultAppData builds the fallback AppData with hardcoded device values
 // used when user metadata does not contain app_data.
 func DefaultAppData() AppData {
 	return AppData{
-		AdvertiserTrackingEnabled:  "True",
-		ApplicationTrackingEnabled: "False",
+		AdvertiserTrackingEnabled:  1,
+		ApplicationTrackingEnabled: 1,
 		ExtInfo:                    serverSideExtInfo(),
 	}
 }
 
-// AppDataFromUserMetadata extracts app_data from user metadata.
-// If metadata contains a valid "app_data" key, it is parsed into AppData.
-// Otherwise, the default hardcoded AppData is returned.
+// AppDataFromUserMetadata builds AppData from the app_data the app saved in user metadata, falling back to
+// DefaultAppData when there is none. Application tracking is always reported as enabled, whatever was saved (the apps
+// have no opt-out and saved "False"); advertiser tracking is disabled only when the saved value says so.
 func AppDataFromUserMetadata(metadata utils.Metadata) AppData {
-	if metadata == nil {
-		return DefaultAppData()
-	}
+	appData := DefaultAppData()
 
-	appDataRaw, ok := metadata["app_data"]
-	if !ok || appDataRaw == nil {
-		return DefaultAppData()
+	// Read field by field, so that one malformed value cannot undo the other (a saved opt-out above all)
+	saved, _ := metadata["app_data"].(map[string]interface{})                   // nil when nothing (usable) is saved
+	if extInfo := stringList(saved["extinfo"]); len(extInfo) == extInfoFields { // else keep the fallback: Meta wants them all
+		appData.ExtInfo = extInfo
 	}
-
-	// Marshal the app_data value back to JSON, then unmarshal into AppData struct
-	jsonBytes, err := json.Marshal(appDataRaw)
-	if err != nil {
-		return DefaultAppData()
+	switch strings.ToLower(fmt.Sprint(saved["advertiser_tracking_enabled"])) { // the apps save "True"/"False"
+	case "false", "0":
+		appData.AdvertiserTrackingEnabled = 0
 	}
-
-	var appData AppData
-	if err := json.Unmarshal(jsonBytes, &appData); err != nil {
-		return DefaultAppData()
-	}
-
 	return appData
 }
+
+// stringList returns a decoded JSON array of strings, nil when value is anything else.
+func stringList(value interface{}) []string {
+	items, _ := value.([]interface{})
+	list := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return nil
+		}
+		list = append(list, s)
+	}
+	return list
+}
+
+// extInfoFields is the number of entries of an "a2" (Android) or "i2" (iOS) extinfo array.
+const extInfoFields = 16
 
 // serverSideExtInfo builds the extinfo array for server-side events.
 // Meta requires "a2" format with exactly 16 fields.
@@ -132,6 +141,7 @@ type MetaEventParams struct {
 	ActionSource string   // Where the event occurred: "app" or "website"
 	Phone        string   // Raw phone number (will be hashed)
 	UserID       string   // External user ID
+	ClientIP     string   // The user's IP address at checkout (sent as is, never hashed; empty when unknown)
 	Currency     string   // ISO 4217 currency code (e.g., "INR")
 	Value        float64  // Monetary value in decimal (e.g., 99.00)
 	ContentName  string   // Display name for the product/event
@@ -156,8 +166,9 @@ func NewAppEventData(params MetaEventParams) MetaEventData {
 		EventTime:    eventTime,
 		ActionSource: params.ActionSource,
 		UserData: UserData{
-			Phone:      HashPhone(params.Phone),
-			ExternalID: params.UserID,
+			Phone:           HashPhone(params.Phone),
+			ExternalID:      params.UserID,
+			ClientIPAddress: params.ClientIP,
 		},
 		CustomData: CustomData{
 			Currency:    params.Currency,
@@ -181,9 +192,10 @@ func NewAppEventData(params MetaEventParams) MetaEventData {
 
 	if params.ActionSource == "app" {
 		if params.AppData != nil {
-			event.AppData = *params.AppData
+			event.AppData = params.AppData
 		} else {
-			event.AppData = DefaultAppData()
+			appData := DefaultAppData()
+			event.AppData = &appData
 		}
 	}
 
@@ -217,7 +229,7 @@ type conversionAPIEvent struct {
 	EventTime    int64      `json:"event_time"`
 	UserData     UserData   `json:"user_data"`
 	CustomData   CustomData `json:"custom_data"`
-	AppData      AppData    `json:"app_data,omitempty"`
+	AppData      *AppData   `json:"app_data,omitempty"`
 	EventID      string     `json:"event_id,omitempty"`
 	ActionSource string     `json:"action_source"`
 }
@@ -255,7 +267,7 @@ func (c *MetaDatasetClient) SendEvent(event MetaEventData) error {
 	}
 
 	// Construct API URL: /v21.0/{dataset_id}/events
-	url := fmt.Sprintf("%s/%s/events?access_token=%s", MetaConversionsAPIURL, event.DatasetID, event.AccessToken)
+	url := fmt.Sprintf("%s/%s/events", MetaConversionsAPIURL, event.DatasetID)
 
 	// Prepare request payload
 	payload := conversionAPIRequest{
@@ -287,6 +299,8 @@ func (c *MetaDatasetClient) SendEvent(event MetaEventData) error {
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	// In a header, never in the URL: transport errors quote the URL, and they are logged and sent to Sentry.
+	req.Header.Set("Authorization", "Bearer "+event.AccessToken)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

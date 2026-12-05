@@ -92,7 +92,7 @@ func (h *Handler) Create(c *gin.Context) {
 	res, err := h.svc.Create(c.Request.Context(), service.CreateRequest{
 		UserID: req.UserID, AppName: req.AppName, Gateway: req.Gateway, PaymentType: models.PaymentType(req.PaymentType), Currency: req.Currency,
 		AuthorizationAmount: req.AuthorizationAmount, MaxDebitAmount: req.MaxDebitAmount, Amount: req.Amount, StartAt: req.StartAt.UTC(),
-		BillingFrequency: req.BillingFrequency, OneTimeKind: req.OneTimeKind, ReturnURL: req.ReturnURL,
+		BillingFrequency: req.BillingFrequency, OneTimeKind: req.OneTimeKind, ReturnURL: req.ReturnURL, ClientIP: c.ClientIP(),
 	})
 	if err != nil {
 		respondServiceError(c, "AutopayCreate", err)

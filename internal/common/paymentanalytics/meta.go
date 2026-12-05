@@ -33,6 +33,7 @@ type MetaEvent struct {
 	AmountPaise int64
 	Name        string // StartTrial, Purchase
 	ContentName string
+	ClientIP    string // the user's IP at checkout (see ClientIP), empty when unknown
 	// EntityTag and EntityID name the payment record in Sentry reports ("recurring_payment_id" or "autopay_mandate_id").
 	EntityTag, EntityID string
 }
@@ -55,7 +56,7 @@ func (p *MetaPublisher) Publish(ev MetaEvent, user *userModels.User) {
 	eventID := row.ID.String()
 	data := notification.NewAppEventData(notification.MetaEventParams{
 		DatasetID: cfg.DatasetID, AccessToken: cfg.AccessToken, EventName: ev.Name, ActionSource: "app",
-		Phone: phone, UserID: ev.UserID.String(), Currency: ev.Currency, Value: value, ContentName: ev.ContentName,
+		Phone: phone, UserID: ev.UserID.String(), ClientIP: ev.ClientIP, Currency: ev.Currency, Value: value, ContentName: ev.ContentName,
 		ContentID: eventID, DedupSource: eventID, EventID: eventID, AppData: &appData,
 	})
 	if err := p.Client.SendEvent(data); err != nil {

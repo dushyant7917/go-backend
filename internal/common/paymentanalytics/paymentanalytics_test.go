@@ -41,11 +41,19 @@ func TestStateAndLanguageCode(t *testing.T) {
 
 func TestPhoneAndAppData(t *testing.T) {
 	cc, ph := "91", "9876543210"
-	if phone, _ := phoneAndAppData(&userModels.User{CountryCode: &cc, Phone: &ph}); phone != "919876543210" {
+	if phone, _ := phoneAndAppData(&userModels.User{CountryCode: &cc, Phone: &ph}); phone != "+919876543210" {
 		t.Fatalf("phone = %q", phone)
+	}
+	plusCC := "+91"
+	if phone, _ := phoneAndAppData(&userModels.User{CountryCode: &plusCC, Phone: &ph}); phone != "+919876543210" {
+		t.Fatalf("phone with a + country code = %q", phone)
 	}
 	if phone, _ := phoneAndAppData(&userModels.User{Phone: &ph}); phone != "" {
 		t.Fatalf("a missing country code gives no phone, got %q", phone)
+	}
+	trunk := "09876543210"
+	if phone, _ := phoneAndAppData(&userModels.User{CountryCode: &cc, Phone: &trunk}); phone != "+919876543210" {
+		t.Fatalf("a leading 0 of the national number is dropped, got %q", phone)
 	}
 	phone, appData := phoneAndAppData(nil)
 	if phone != "" || !reflect.DeepEqual(appData, notification.DefaultAppData()) {
@@ -141,7 +149,7 @@ func TestMetaPublishRecordsTheEventAndSendsIt(t *testing.T) {
 	if got.CustomData.Value != 799.0 || got.CustomData.Currency != "INR" || got.CustomData.ContentName != ev.ContentName {
 		t.Fatalf("custom data %+v", got.CustomData)
 	}
-	if got.UserData.Phone == "" || got.UserData.ExternalID != ev.UserID.String() {
+	if got.UserData.Phone != notification.HashPhone("919876543210") || got.UserData.ExternalID != ev.UserID.String() {
 		t.Fatalf("user data %+v", got.UserData)
 	}
 }

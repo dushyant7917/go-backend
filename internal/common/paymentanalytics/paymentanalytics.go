@@ -94,14 +94,14 @@ func stateAndLanguageCode(user *userModels.User, appName string) (stateID, langu
 	return stateID, languageCode
 }
 
-// phoneAndAppData derives the Meta event's phone (country code + number, empty when unknown) and app data from the
+// phoneAndAppData derives the Meta event's phone ("+", country code, number; empty when unknown) and app data from the
 // user. Without a user the phone is empty and the app data is Meta's documented fallback.
 func phoneAndAppData(user *userModels.User) (phone string, appData notification.AppData) {
 	if user == nil {
 		return "", notification.DefaultAppData()
 	}
-	if user.CountryCode != nil && user.Phone != nil {
-		phone = *user.CountryCode + *user.Phone
+	if user.CountryCode != nil && user.Phone != nil && *user.CountryCode != "" && *user.Phone != "" {
+		phone = utils.E164Phone(*user.CountryCode, *user.Phone)
 	}
 	return phone, notification.AppDataFromUserMetadata(user.Metadata)
 }
