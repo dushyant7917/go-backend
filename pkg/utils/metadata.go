@@ -5,6 +5,11 @@ import (
 	"encoding/json"
 )
 
+// MetadataKeyAppData is the users.metadata key holding the app's snapshot of the device (tracking flags, extinfo,
+// madid, anon_id), sent to Meta with the user's events. It is always replaced as a whole, never merged: a field the
+// app leaves out (an advertising ID the user has deleted) must not survive.
+const MetadataKeyAppData = "app_data"
+
 // Metadata is a custom type for JSONB fields
 type Metadata map[string]interface{}
 

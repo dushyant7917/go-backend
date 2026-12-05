@@ -39,24 +39,24 @@ func TestStateAndLanguageCode(t *testing.T) {
 	}
 }
 
-func TestPhoneAndAppData(t *testing.T) {
+func TestUserSignals(t *testing.T) {
 	cc, ph := "91", "9876543210"
-	if phone, _ := phoneAndAppData(&userModels.User{CountryCode: &cc, Phone: &ph}); phone != "+919876543210" {
+	if phone, _, _ := userSignals(&userModels.User{CountryCode: &cc, Phone: &ph}); phone != "+919876543210" {
 		t.Fatalf("phone = %q", phone)
 	}
 	plusCC := "+91"
-	if phone, _ := phoneAndAppData(&userModels.User{CountryCode: &plusCC, Phone: &ph}); phone != "+919876543210" {
+	if phone, _, _ := userSignals(&userModels.User{CountryCode: &plusCC, Phone: &ph}); phone != "+919876543210" {
 		t.Fatalf("phone with a + country code = %q", phone)
 	}
-	if phone, _ := phoneAndAppData(&userModels.User{Phone: &ph}); phone != "" {
+	if phone, _, _ := userSignals(&userModels.User{Phone: &ph}); phone != "" {
 		t.Fatalf("a missing country code gives no phone, got %q", phone)
 	}
 	trunk := "09876543210"
-	if phone, _ := phoneAndAppData(&userModels.User{CountryCode: &cc, Phone: &trunk}); phone != "+919876543210" {
+	if phone, _, _ := userSignals(&userModels.User{CountryCode: &cc, Phone: &trunk}); phone != "+919876543210" {
 		t.Fatalf("a leading 0 of the national number is dropped, got %q", phone)
 	}
-	phone, appData := phoneAndAppData(nil)
-	if phone != "" || !reflect.DeepEqual(appData, notification.DefaultAppData()) {
+	phone, appData, ids := userSignals(nil)
+	if phone != "" || ids != (notification.DeviceIDs{}) || !reflect.DeepEqual(appData, notification.DefaultAppData()) {
 		t.Fatalf("a nil user has no phone and Meta's fallback app data, got (%q, %+v)", phone, appData)
 	}
 }
@@ -151,6 +151,14 @@ func TestMetaPublishRecordsTheEventAndSendsIt(t *testing.T) {
 	}
 	if got.UserData.Phone != notification.HashPhone("919876543210") || got.UserData.ExternalID != ev.UserID.String() {
 		t.Fatalf("user data %+v", got.UserData)
+	}
+}
+
+func TestMetaPublishSendsTheDeviceIDs(t *testing.T) {
+	p, _, sender, ev := metaFixture()
+	p.Publish(ev, &userModels.User{Metadata: map[string]interface{}{"app_data": map[string]interface{}{"madid": "ad-1", "anon_id": "XZ1"}}})
+	if len(sender.sent) != 1 || sender.sent[0].UserData.MadID != "ad-1" || sender.sent[0].UserData.AnonID != "XZ1" {
+		t.Fatalf("sent %+v", sender.sent)
 	}
 }
 

@@ -272,6 +272,9 @@ func applyUserUpdates(user *models.User, req models.UpdateUserRequest) error {
 		if user.Metadata == nil {
 			user.Metadata = make(utils.Metadata)
 		}
+		if _, ok := req.Metadata[utils.MetadataKeyAppData]; ok {
+			delete(user.Metadata, utils.MetadataKeyAppData) // a snapshot: replaced, not merged
+		}
 		mergeMetadataValue(user.Metadata, req.Metadata)
 	}
 	return nil

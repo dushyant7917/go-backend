@@ -94,16 +94,17 @@ func stateAndLanguageCode(user *userModels.User, appName string) (stateID, langu
 	return stateID, languageCode
 }
 
-// phoneAndAppData derives the Meta event's phone ("+", country code, number; empty when unknown) and app data from the
-// user. Without a user the phone is empty and the app data is Meta's documented fallback.
-func phoneAndAppData(user *userModels.User) (phone string, appData notification.AppData) {
+// userSignals derives what a Meta event takes from the user: the phone ("+", country code, number; empty when unknown),
+// the app data and the device IDs. Without a user the app data is Meta's documented fallback and the rest is empty.
+func userSignals(user *userModels.User) (phone string, appData notification.AppData, ids notification.DeviceIDs) {
 	if user == nil {
-		return "", notification.DefaultAppData()
+		return "", notification.DefaultAppData(), ids
 	}
 	if user.CountryCode != nil && user.Phone != nil && *user.CountryCode != "" && *user.Phone != "" {
 		phone = utils.E164Phone(*user.CountryCode, *user.Phone)
 	}
-	return phone, notification.AppDataFromUserMetadata(user.Metadata)
+	appData = notification.AppDataFromUserMetadata(user.Metadata)
+	return phone, appData, notification.DeviceIDsFromUserMetadata(user.Metadata, appData)
 }
 
 // resolveUser returns user, or finds it with find when it is nil. A failed lookup is reported and the event goes on

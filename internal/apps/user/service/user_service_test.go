@@ -1,6 +1,12 @@
 package service
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+
+	"go-backend/internal/apps/user/models"
+	"go-backend/pkg/utils"
+)
 
 func TestMergeMetadataValue(t *testing.T) {
 	tests := []struct {
@@ -51,32 +57,32 @@ func TestMergeMetadataValue(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mergeMetadataValue(tt.dst, tt.src)
-			if !deepEqual(tt.dst, tt.want) {
+			if !reflect.DeepEqual(tt.dst, tt.want) {
 				t.Errorf("mergeMetadataValue() = %#v, want %#v", tt.dst, tt.want)
 			}
 		})
 	}
 }
 
-// deepEqual is a minimal recursive equality check for map[string]interface{} values, sufficient
-// for the string/map shapes used in these tests.
-func deepEqual(a, b interface{}) bool {
-	aMap, aIsMap := a.(map[string]interface{})
-	bMap, bIsMap := b.(map[string]interface{})
-	if aIsMap != bIsMap {
-		return false
+// app_data is the device's snapshot: an update replaces it, so an advertising ID the app stopped sending is gone, while
+// other nested metadata keeps merging.
+func TestApplyUserUpdatesReplacesAppData(t *testing.T) {
+	user := &models.User{Metadata: utils.Metadata{
+		"app_data":    map[string]interface{}{"madid": "old-ad-id", "anon_id": "a1"},
+		"status_data": map[string]interface{}{"picture_key": "k", "name": "n"},
+	}}
+	err := applyUserUpdates(user, models.UpdateUserRequest{Metadata: utils.Metadata{
+		"app_data":    map[string]interface{}{"anon_id": "a2"},
+		"status_data": map[string]interface{}{"name": "m"},
+	}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if aIsMap {
-		if len(aMap) != len(bMap) {
-			return false
-		}
-		for k, v := range aMap {
-			bv, ok := bMap[k]
-			if !ok || !deepEqual(v, bv) {
-				return false
-			}
-		}
-		return true
+	want := utils.Metadata{
+		"app_data":    map[string]interface{}{"anon_id": "a2"},
+		"status_data": map[string]interface{}{"picture_key": "k", "name": "m"},
 	}
-	return a == b
+	if !reflect.DeepEqual(user.Metadata, want) {
+		t.Fatalf("metadata = %v, want %v", user.Metadata, want)
+	}
 }

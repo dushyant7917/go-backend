@@ -76,6 +76,31 @@ func TestAMalformedExtInfoDoesNotUndoTheAdvertiserOptOut(t *testing.T) {
 	}
 }
 
+func TestDeviceIDsFromUserMetadata(t *testing.T) {
+	saved := func(advertiser, madID string) utils.Metadata {
+		return utils.Metadata{"app_data": map[string]interface{}{"advertiser_tracking_enabled": advertiser, "madid": madID, "anon_id": "XZ1"}}
+	}
+	for name, c := range map[string]struct {
+		metadata utils.Metadata
+		want     DeviceIDs
+	}{
+		"nothing saved":             {nil, DeviceIDs{}},
+		"tracking on":               {saved("True", "ad-1"), DeviceIDs{MadID: "ad-1", AnonID: "XZ1"}},
+		"opted out":                 {saved("False", "ad-1"), DeviceIDs{AnonID: "XZ1"}},
+		"deleted advertising ID":    {saved("True", "00000000-0000-0000-0000-000000000000"), DeviceIDs{AnonID: "XZ1"}},
+		"app_data of another shape": {utils.Metadata{"app_data": "junk"}, DeviceIDs{}},
+	} {
+		if got := DeviceIDsFromUserMetadata(c.metadata, AppDataFromUserMetadata(c.metadata)); got != c.want {
+			t.Errorf("%s: %+v, want %+v", name, got, c.want)
+		}
+	}
+
+	body, err := json.Marshal(NewAppEventData(MetaEventParams{DeviceIDs: DeviceIDs{MadID: "ad-1", AnonID: "XZ1"}}).UserData)
+	if err != nil || !strings.Contains(string(body), `"madid":"ad-1","anon_id":"XZ1"`) {
+		t.Errorf("the IDs are sent unhashed: %s %v", body, err)
+	}
+}
+
 func TestAppDataIsSentOnlyForAppEvents(t *testing.T) {
 	for source, want := range map[string]bool{"app": true, "website": false} {
 		event := NewAppEventData(MetaEventParams{ActionSource: source})

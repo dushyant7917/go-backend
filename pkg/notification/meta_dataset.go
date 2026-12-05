@@ -51,6 +51,8 @@ type UserData struct {
 	ExternalID      string `json:"external_id,omitempty"` // User ID from your system
 	ClientIPAddress string `json:"client_ip_address,omitempty"`
 	ClientUserAgent string `json:"client_user_agent,omitempty"`
+	MadID           string `json:"madid,omitempty"`   // Android advertising ID, sent as is, never hashed
+	AnonID          string `json:"anon_id,omitempty"` // Meta SDK install ID (app events only), never hashed
 }
 
 // AppData contains app-specific information for Meta Conversions API events.
@@ -79,7 +81,7 @@ func AppDataFromUserMetadata(metadata utils.Metadata) AppData {
 	appData := DefaultAppData()
 
 	// Read field by field, so that one malformed value cannot undo the other (a saved opt-out above all)
-	saved, _ := metadata["app_data"].(map[string]interface{})                   // nil when nothing (usable) is saved
+	saved := savedAppData(metadata)
 	if extInfo := stringList(saved["extinfo"]); len(extInfo) == extInfoFields { // else keep the fallback: Meta wants them all
 		appData.ExtInfo = extInfo
 	}
@@ -88,6 +90,33 @@ func AppDataFromUserMetadata(metadata utils.Metadata) AppData {
 		appData.AdvertiserTrackingEnabled = 0
 	}
 	return appData
+}
+
+// savedAppData returns the app_data the app saved in user metadata, nil when nothing (usable) is saved.
+func savedAppData(metadata utils.Metadata) map[string]interface{} {
+	saved, _ := metadata[utils.MetadataKeyAppData].(map[string]interface{})
+	return saved
+}
+
+// DeviceIDs are the identifiers of the user's device and app install that Meta matches app events with.
+type DeviceIDs struct {
+	MadID  string // advertising ID
+	AnonID string // install ID
+}
+
+// zeroAdvertiserID is what Android returns once the user has deleted their advertising ID.
+const zeroAdvertiserID = "00000000-0000-0000-0000-000000000000"
+
+// DeviceIDsFromUserMetadata returns the IDs the app saved, empty where there is none. The advertising ID is left out
+// when appData (see AppDataFromUserMetadata, for the same metadata) has advertiser tracking disabled.
+func DeviceIDsFromUserMetadata(metadata utils.Metadata, appData AppData) DeviceIDs {
+	saved := savedAppData(metadata)
+	var ids DeviceIDs
+	ids.AnonID, _ = saved["anon_id"].(string)
+	if madID, _ := saved["madid"].(string); appData.AdvertiserTrackingEnabled == 1 && madID != zeroAdvertiserID {
+		ids.MadID = madID
+	}
+	return ids
 }
 
 // stringList returns a decoded JSON array of strings, nil when value is anything else.
@@ -135,20 +164,21 @@ func serverSideExtInfo() []string {
 // This is used by both subscription and recurring payment services to avoid
 // duplicating the MetaEventData construction logic.
 type MetaEventParams struct {
-	DatasetID    string   // Meta dataset_id from config
-	AccessToken  string   // Meta access token from config
-	EventName    string   // Event name (e.g., "SubscriptionCharged", "RecurringPaymentStarted")
-	ActionSource string   // Where the event occurred: "app" or "website"
-	Phone        string   // Raw phone number (will be hashed)
-	UserID       string   // External user ID
-	ClientIP     string   // The user's IP address at checkout (sent as is, never hashed; empty when unknown)
-	Currency     string   // ISO 4217 currency code (e.g., "INR")
-	Value        float64  // Monetary value in decimal (e.g., 99.00)
-	ContentName  string   // Display name for the product/event
-	ContentID    string   // ID for the content item (plan ID, recurring payment ID, etc.)
-	DedupSource  string   // Source ID for event deduplication (payment ID, subscription ID, etc.)
-	EventID      string   // Explicit event ID for deduplication (if empty, generated from DedupSource)
-	AppData      *AppData // Optional: if nil and ActionSource is "app", default AppData is used
+	DatasetID    string    // Meta dataset_id from config
+	AccessToken  string    // Meta access token from config
+	EventName    string    // Event name (e.g., "SubscriptionCharged", "RecurringPaymentStarted")
+	ActionSource string    // Where the event occurred: "app" or "website"
+	Phone        string    // Raw phone number (will be hashed)
+	UserID       string    // External user ID
+	ClientIP     string    // The user's IP address at checkout (sent as is, never hashed; empty when unknown)
+	Currency     string    // ISO 4217 currency code (e.g., "INR")
+	Value        float64   // Monetary value in decimal (e.g., 99.00)
+	ContentName  string    // Display name for the product/event
+	ContentID    string    // ID for the content item (plan ID, recurring payment ID, etc.)
+	DedupSource  string    // Source ID for event deduplication (payment ID, subscription ID, etc.)
+	EventID      string    // Explicit event ID for deduplication (if empty, generated from DedupSource)
+	AppData      *AppData  // Optional: if nil and ActionSource is "app", default AppData is used
+	DeviceIDs    DeviceIDs // Optional: the user's advertising and install IDs
 }
 
 // NewAppEventData constructs a MetaEventData for a CAPI event
@@ -169,6 +199,8 @@ func NewAppEventData(params MetaEventParams) MetaEventData {
 			Phone:           HashPhone(params.Phone),
 			ExternalID:      params.UserID,
 			ClientIPAddress: params.ClientIP,
+			MadID:           params.DeviceIDs.MadID,
+			AnonID:          params.DeviceIDs.AnonID,
 		},
 		CustomData: CustomData{
 			Currency:    params.Currency,

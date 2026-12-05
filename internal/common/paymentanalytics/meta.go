@@ -51,13 +51,13 @@ func (p *MetaPublisher) Publish(ev MetaEvent, user *userModels.User) {
 	if !ok {
 		return
 	}
-	phone, appData := phoneAndAppData(resolveUser(user, p.FindUser, ev.UserID, "Meta Dataset"))
+	phone, appData, deviceIDs := userSignals(resolveUser(user, p.FindUser, ev.UserID, "Meta Dataset"))
 
 	eventID := row.ID.String()
 	data := notification.NewAppEventData(notification.MetaEventParams{
 		DatasetID: cfg.DatasetID, AccessToken: cfg.AccessToken, EventName: ev.Name, ActionSource: "app",
 		Phone: phone, UserID: ev.UserID.String(), ClientIP: ev.ClientIP, Currency: ev.Currency, Value: value, ContentName: ev.ContentName,
-		ContentID: eventID, DedupSource: eventID, EventID: eventID, AppData: &appData,
+		ContentID: eventID, DedupSource: eventID, EventID: eventID, AppData: &appData, DeviceIDs: deviceIDs,
 	})
 	if err := p.Client.SendEvent(data); err != nil {
 		fmt.Printf("[Meta Dataset ERROR] Failed to send %s event: %v\n", ev.Name, err)
