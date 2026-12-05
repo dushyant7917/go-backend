@@ -108,7 +108,7 @@ func (s *Service) createNextCycle(mandateID uuid.UUID, due time.Time) (uuid.UUID
 
 // ==================== Notify retry attempts ====================
 
-// NotifyRetryAttempts creates the next attempt (new id, reduced amount) for unpaid cycles and sends its pre-debit
+// NotifyRetryAttempts creates the next attempt (new id; the amount is the ladder step of the counted attempts) for unpaid cycles and sends its pre-debit
 // notification. It never stacks a new attempt on one that is still open.
 func (s *Service) NotifyRetryAttempts(ctx context.Context) error {
 	return s.notifyInWindow(ctx, "autopay_notify_retry_attempts", s.repo.FindRecurringMandatesForRetry, s.notifyRetryAttempt)
@@ -220,7 +220,7 @@ func (s *Service) sendNotification(ctx context.Context, rg *ResolvedGateway, att
 		}
 		s.events.NotificationSendFailed(m, a.Amount, gatewayCode(callErr))
 		return s.mutateAttempt(attemptID, func(st State) Effects {
-			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryNotificationFailed, Code: gatewayCode(callErr), Description: callErr.Error(), Counts: true, MandateDead: dead})
+			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryNotificationFailed, Code: gatewayCode(callErr), Description: callErr.Error(), MandateDead: dead})
 		})
 	default: // transient / outcome unknown / rejected temporarily: leave it for the sync cron to re-send
 		s.events.NotificationSendFailed(m, a.Amount, gatewayCode(callErr))
@@ -345,7 +345,7 @@ func (s *Service) afterDebitSubmission(ctx context.Context, rg *ResolvedGateway,
 		}
 		s.events.DebitSubmitFailed(m, a.Amount, code)
 		return s.mutateAttempt(a.ID, func(st State) Effects {
-			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryRejectedPermanently, Code: code, Description: callErr.Error(), Counts: true, MandateDead: dead})
+			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryRejectedPermanently, Code: code, Description: callErr.Error(), MandateDead: dead})
 		})
 
 	case gateway.IsKind(callErr, gateway.ErrorKindRejectedTemporarily):
@@ -406,7 +406,7 @@ func (s *Service) recordDebitSubmitted(attemptID uuid.UUID, sub *gateway.DebitSu
 }
 
 // temporaryRejection counts a timing-only rejection (UPI blackout window): below the limit the claim is released so
-// the next debit run retries it without using up an attempt; at the limit the attempt fails and counts.
+// the next debit run retries it without using up an attempt; at the limit the attempt fails (rollingbilling.FailureCounts decides whether it counts).
 func (s *Service) temporaryRejection(st State, code, description string) Effects {
 	a := st.Attempt
 	a.DebitTemporaryRejectionCount++
@@ -418,12 +418,12 @@ func (s *Service) temporaryRejection(st State, code, description string) Effects
 }
 
 // gatewayUnavailable handles a gateway-side failure: below the limit the claim is released for the next debit run;
-// at the limit the attempt fails as gateway_unavailable and does NOT count toward the cycle's attempt limit or reduce the amount.
+// at the limit the attempt fails as gateway_unavailable, a temporary failure (see countsTowardLadder).
 func (s *Service) gatewayUnavailable(st State, code, description string) Effects {
 	a := st.Attempt
 	a.DebitGatewayUnavailableRetryCount++
 	if a.DebitGatewayUnavailableRetryCount >= maxGatewayUnavailableRetriesPerChargeAttempt {
-		return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryGatewayUnavailable, Code: code, Description: description, Counts: false})
+		return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryGatewayUnavailable, Code: code, Description: description})
 	}
 	releaseDebitClaim(a)
 	return Effects{Changed: true}
@@ -865,7 +865,7 @@ func scheduledDebitAt(c *models.AutopayBillingCycle) time.Time {
 	return c.StartAt
 }
 
-// permanentFailure is a customer/bank-side failure: it counts toward the cycle's attempt limit and drives the amount ladder.
+// permanentFailure is a customer/bank-side failure (whether it counts toward the ladder is decided by countsTowardLadder).
 func permanentFailure(code, description string) Failure {
-	return Failure{Category: models.FailureCategoryRejectedPermanently, Code: code, Description: description, Counts: true}
+	return Failure{Category: models.FailureCategoryRejectedPermanently, Code: code, Description: description}
 }

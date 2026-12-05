@@ -20,7 +20,7 @@ const (
 	// ErrorKindAlreadyProcessed: the gateway says the operation was already done (duplicate redeem, paid order).
 	ErrorKindAlreadyProcessed ErrorKind = "already_processed"
 	// ErrorKindRejectedPermanently: a definite business rejection (bank/customer decline, mandate revoked, limit
-	// exceeded). The attempt fails and counts toward the 9.
+	// exceeded). The attempt fails; whether it moves the amount ladder is the billing policy's call (rollingbilling.FailureCounts).
 	ErrorKindRejectedPermanently ErrorKind = "rejected_permanently"
 	// ErrorKindRejectedTemporarily: a rejection that is only a timing problem (UPI blackout window, temporary
 	// restriction). Retried at the next debit runs up to a small limit, then fails.

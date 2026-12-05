@@ -172,3 +172,36 @@ func TestExtendAccess(t *testing.T) {
 		t.Error("result must be UTC")
 	}
 }
+
+func TestOnlyAFailureCallingForALowerAmountCountsBeforeTheAllowanceIsUsedUp(t *testing.T) {
+	for _, failure := range []string{
+		"Insufficient balance in your account. Please add funds and try again.", // Razorpay
+		"Transaction failed due to insufficient funds.",
+		"DEBIT HAS BEEN FAILED|INSUFFICIENT FUNDS IN CUSTOMER (REMITTER) ACCOUNT", // Cashfree
+		"DEBIT FAILED | Insufficient Funds In Customer (Remitter) Account",
+		"INSUFFICIENT_BALANCE Z9", // PhonePe code
+		"GATEWAY_ERROR insufficient_funds",
+		"Payment amount exceeds your bank's limit. Please try with a lower amount or contact your bank to increase the limit.",
+		"DEBIT FAILED | Per Transaction Limit Exceeded As Set By Remitting Member",
+	} {
+		if !FailureCounts(failure, 0) {
+			t.Errorf("%q calls for a lower amount", failure)
+		}
+	}
+	for _, failure := range []string{
+		"", "DEBIT HAS BEEN FAILED", "PSP NOT AVAILABLE", "Your bank declined the payment.",
+		"Payment was unsuccessful due to a temporary issue. Any amount deducted will be refunded within 5-7 working days.",
+		"The payment request failed as the pre-debit notification was not sent to the customer",
+		"You've exceeded the number of allowed transactions. Please try again later or contact your bank.",
+		"You have exceeded the incorrect UPI PIN attempts. You can use another bank account or retry after 24 hours.",
+		"Payment was unsuccessful as you have breached the limit to enter UPI PIN incorrectly.",
+	} {
+		if FailureCounts(failure, 0) {
+			t.Errorf("%q does not call for a lower amount", failure)
+		}
+	}
+	// any failure counts once the allowance is used up
+	if FailureCounts("PSP NOT AVAILABLE", MaxUncountedAttemptsPerRound-1) || !FailureCounts("PSP NOT AVAILABLE", MaxUncountedAttemptsPerRound) {
+		t.Error("a temporary failure is written off exactly MaxUncountedAttemptsPerRound times")
+	}
+}

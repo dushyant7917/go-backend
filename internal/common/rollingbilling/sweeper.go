@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go-backend/internal/common/parallel"
+	"go-backend/pkg/utils"
 
 	"github.com/google/uuid"
 )
@@ -50,13 +51,7 @@ func HealsWithoutProgress(metadata map[string]any, progress string, now time.Tim
 	if last, err := time.Parse(time.RFC3339, at); err != nil || now.Sub(last) >= SweeperHealMemory {
 		return 0
 	}
-	switch n := mark["heals"].(type) {
-	case float64: // read back from the database
-		return int(n)
-	case int:
-		return n
-	}
-	return 0
+	return utils.Metadata(mark).Int("heals")
 }
 
 // HealMark is the value to store under SweeperMarkKey after rescheduling a row, at the time now, for the heals-th time at this

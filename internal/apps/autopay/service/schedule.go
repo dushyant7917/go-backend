@@ -19,10 +19,10 @@ import (
 // failure at the Rs 99 floor: see rollingbilling.IsTerminalFailure).
 const (
 	// maxTemporaryRejectionsPerChargeAttempt: rejections that are only a timing problem (UPI blackout window).
-	// The 2nd one fails the attempt and it counts.
+	// The 2nd one fails the attempt.
 	maxTemporaryRejectionsPerChargeAttempt = 2
 	// maxGatewayUnavailableRetriesPerChargeAttempt: releases after a gateway-side failure. After 2 the attempt fails as
-	// gateway_unavailable without counting toward the cycle's attempt limit.
+	// gateway_unavailable. (Whether either failure counts toward the ladder is rollingbilling.FailureCounts' call.)
 	maxGatewayUnavailableRetriesPerChargeAttempt = 2
 	// maxPreDebitNotificationSendAttempts: the first send plus one re-send by the next sync run.
 	maxPreDebitNotificationSendAttempts = 2
@@ -76,8 +76,8 @@ func PlanEnd(frequency string, start time.Time) (time.Time, error) {
 // NewMerchantAutopayID is the id of a new autopay_mandates row as the gateway knows it.
 func NewMerchantAutopayID() string { return "ap_" + compactUUID(uuid.New()) }
 
-// MerchantPaymentIDFor is the id of a charge attempt. replacement is how many earlier NON-counted (gateway
-// unavailable) attempts of the same number the cycle already has, so a replacement attempt that reuses its number
+// MerchantPaymentIDFor is the id of a charge attempt. replacement is how many earlier NON-counted (written-off
+// temporary failure) attempts of the same number the cycle already has, so a replacement attempt that reuses its number
 // still gets a unique id.
 func MerchantPaymentIDFor(billingCycleID uuid.UUID, attemptNumber, replacement int) string {
 	id := fmt.Sprintf("pay_%s_a%d", compactUUID(billingCycleID), attemptNumber)

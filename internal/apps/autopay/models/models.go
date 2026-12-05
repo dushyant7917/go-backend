@@ -197,7 +197,7 @@ type AutopayChargeAttempt struct {
 	BillingCycleID                    uuid.UUID           `gorm:"type:uuid;not null" json:"billing_cycle_id"`
 	GatewayConfigID                   uuid.UUID           `gorm:"type:uuid;not null" json:"gateway_config_id"`
 	AttemptNumber                     int                 `gorm:"not null" json:"attempt_number"`
-	CountsTowardAttemptLimit          bool                `gorm:"not null" json:"counts_toward_attempt_limit"` // set explicitly: true for a normal attempt, false for a gateway_unavailable one
+	CountsTowardAttemptLimit          bool                `gorm:"not null" json:"counts_toward_attempt_limit"` // set explicitly: true for a normal attempt, false for one written off as temporary
 	MerchantPaymentID                 string              `gorm:"not null;size:100" json:"merchant_payment_id"`
 	GatewayOrderID                    *string             `gorm:"size:100" json:"gateway_order_id,omitempty"`
 	GatewayPaymentID                  *string             `gorm:"size:100" json:"gateway_payment_id,omitempty"`

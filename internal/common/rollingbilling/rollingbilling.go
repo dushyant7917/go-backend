@@ -2,8 +2,11 @@
 // autopay system, so the two cannot drift apart. Change the numbers here, nowhere else.
 //
 // The policy, for every billing frequency:
-//   - A mandate is billed in rounds. A round starts at max_amount and, after each failed attempt, retries RetryIntervalDays
-//     later at max(FloorAmount, previous amount - deductionPerRetry).
+//   - A mandate is billed in rounds. A round starts at max_amount and, after each failed attempt that counts, retries
+//     RetryIntervalDays later at max(FloorAmount, previous amount - deductionPerRetry).
+//   - A failure saying a smaller amount might succeed (too little money, over a bank's amount limit)
+//     always counts. Any other failure is treated as temporary: it is written off (retried at the same amount) up to
+//     MaxUncountedAttemptsPerRound times a round, and counts after that (FailureCounts).
 //   - A round ends with a success (the next round starts SuccessIntervalDays later, again at max_amount) or with the
 //     second consecutive failed attempt at FloorAmount or less (the mandate is then retired).
 //   - Every success extends how long the user can use the app by PlanDays(frequency) x amount charged / max_amount whole
@@ -13,6 +16,7 @@
 package rollingbilling
 
 import (
+	"strings"
 	"time"
 
 	"go-backend/internal/common/billingwindow"
@@ -55,10 +59,10 @@ const (
 	// a week) must come back by itself, while one that is really broken is retried a few times a fortnight and reported.
 	SweeperHealMemory = 14 * 24 * time.Hour
 
-	// MaxUncountedAttemptsPerRound bounds the attempts of one round that may be written off as the gateway's fault (the old
-	// Razorpay stack: a Razorpay / network error on the charge call). After this many the next failure counts like any other, so
-	// an error that is not really transient cannot keep a round retrying every night for ever.
-	MaxUncountedAttemptsPerRound = 5
+	// MaxUncountedAttemptsPerRound is how many failed attempts of one round may be written off as temporary (every failure
+	// that does not say a smaller amount might succeed, see FailureCounts). After this many the next failure counts like any other, so an
+	// error that never clears cannot keep a round retrying every night for ever.
+	MaxUncountedAttemptsPerRound = 3
 
 	// OldStackAccessGrace is the slack the subscription-status check keeps past access_valid_until in the OLD Razorpay stack
 	// (autopay has none). Its cycle 0 (the trial, or the first paid period) deliberately ends this long BEFORE the first billing
@@ -69,10 +73,10 @@ const (
 	// ActiveMandateAccessWindow is how long past access_valid_until a user whose recurring mandate is still ACTIVE keeps access
 	// (the subscription-status check, both stacks). An active mandate is one we are still charging, and between two paid
 	// periods it is in a retry round that lasts at most about 27 days (a yearly Rs 899 mandate: 10 attempts, 3 days apart), plus up
-	// to 2 nights before the first attempt is debited and the day the old stack's cycle 0 ends before its first billing date; the
-	// ladder then retires the mandate. 35 days leaves a margin on top of that. Beyond this window a mandate that is "active"
-	// but no longer charging (a stuck row, a missed webhook) stops giving access. A cancelled, expired or paused mandate, and
-	// a one-time purchase, get no such window.
+	// to 2 nights before the first attempt is debited, the day the old stack's cycle 0 ends before its first billing date and
+	// about 2 days for each written-off retry (MaxUncountedAttemptsPerRound); the ladder then retires the mandate. 35 days only
+	// just covers that. Beyond this window a mandate that is "active" but no longer charging (a stuck row, a missed webhook) stops giving
+	// access. A cancelled, expired or paused mandate, and a one-time purchase, get no such window.
 	ActiveMandateAccessWindow = 35 * 24 * time.Hour
 
 	// SweeperBatchSize is the most mandates one night's stale-schedule sweeper heals (or tokens it cancels) per run; the rest
@@ -90,6 +94,34 @@ const (
 	// month is short. A monthly plan is 28 days, a yearly one 12 x 28 = 336.
 	daysPerMonth = 28
 )
+
+// lowerAmountReasons are the parts of a failure's code or text (lower case) saying that a smaller amount might succeed:
+//   - "insufficient": too little money. Every such wording on record has it (Razorpay "Insufficient balance in your
+//     account" and "... due to insufficient funds", Cashfree "... INSUFFICIENT FUNDS IN CUSTOMER (REMITTER) ACCOUNT",
+//     PhonePe the code INSUFFICIENT_BALANCE);
+//   - the amount is over a bank's limit: Razorpay "Payment amount exceeds your bank's limit. Please try with a lower
+//     amount...", Cashfree "... Per Transaction Limit Exceeded As Set By Remitting Member". (Limits on the number of
+//     transactions or PIN attempts are not meant: a smaller amount does not help with those.)
+var lowerAmountReasons = []string{"insufficient", "payment amount exceeds", "per transaction limit exceeded"}
+
+// FailureCounts says whether a failed attempt of an open round counts, i.e. moves the next one down the amount ladder and
+// toward the end of the mandate; failure is the failure's code and text, writtenOff how many attempts of the round have been
+// written off so far. The one rule of both stacks: a failure that says a smaller amount might succeed counts straight away;
+// any other is treated as temporary and counts only once the round has used up MaxUncountedAttemptsPerRound.
+func FailureCounts(failure string, writtenOff int) bool {
+	return callsForLowerAmount(failure) || writtenOff >= MaxUncountedAttemptsPerRound
+}
+
+// callsForLowerAmount reports whether a failure's code or text says that a smaller amount might succeed (lowerAmountReasons).
+func callsForLowerAmount(failure string) bool {
+	failure = strings.ToLower(failure)
+	for _, r := range lowerAmountReasons {
+		if strings.Contains(failure, r) {
+			return true
+		}
+	}
+	return false
+}
 
 // planDays is the length of one plan, in days, per billing frequency. The old stack's "as_presented" (and anything
 // unknown to it) is a monthly plan, which is what its code always defaulted to.

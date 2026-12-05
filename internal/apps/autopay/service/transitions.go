@@ -63,9 +63,6 @@ type Failure struct {
 	Category    models.FailureCategory
 	Code        string
 	Description string
-	// Counts says whether the attempt counts toward the cycle's attempt limit and the reduced-amount ladder. Customer/bank
-	// failures count; gateway_unavailable does not.
-	Counts bool
 	// MandateDead: the mandate itself is unusable (revoked, closed account): cancel it instead of retrying. Decided
 	// by the adapter's error classification (gateway.ErrorKindMandateInvalid).
 	MandateDead bool
@@ -117,7 +114,7 @@ func (e *Engine) OnPreDebitNotificationFailed(s State, code, description string)
 	}
 	failed := string(gateway.NotificationFailed)
 	s.Attempt.PreDebitNotificationStatus = &failed
-	return e.OnChargeFailed(s, Failure{Category: models.FailureCategoryNotificationFailed, Code: code, Description: description, Counts: true})
+	return e.OnChargeFailed(s, Failure{Category: models.FailureCategoryNotificationFailed, Code: code, Description: description})
 }
 
 // ==================== Debit result ====================
@@ -185,6 +182,24 @@ func (e *Engine) grantAccess(m *models.AutopayMandate, c *models.AutopayBillingC
 	c.AccessDays += days // a cycle that was paid twice carries both grants
 }
 
+// metadataKeyUncountedAttempts is the autopay_billing_cycles.metadata key counting the round's written-off attempts.
+const metadataKeyUncountedAttempts = "uncounted_attempts"
+
+// countsTowardLadder decides whether a failure of an open round counts toward the cycle's attempt limit and the
+// reduced-amount ladder (rollingbilling.FailureCounts). One that does not is recorded on the cycle as written off, so call it
+// only for a failure that is about to be applied.
+func countsTowardLadder(c *models.AutopayBillingCycle, f Failure) bool {
+	used := c.Metadata.Int(metadataKeyUncountedAttempts)
+	if rollingbilling.FailureCounts(f.Code+" "+f.Description, used) {
+		return true
+	}
+	if c.Metadata == nil {
+		c.Metadata = utils.Metadata{}
+	}
+	c.Metadata[metadataKeyUncountedAttempts] = used + 1
+	return false
+}
+
 // OnChargeFailed applies a failed debit, a failed notification or a failed authorization.
 func (e *Engine) OnChargeFailed(s State, f Failure) Effects {
 	a, c, m := s.Attempt, s.Cycle, s.Mandate
@@ -195,20 +210,28 @@ func (e *Engine) OnChargeFailed(s State, f Failure) Effects {
 		return Effects{Ignored: "duplicate"}
 	}
 
+	// A late failure on a mandate or cycle that already ended must not revive or re-label it.
+	roundOpen := !mandateEnded(m) && c.Status == models.BillingCycleStatusAwaitingPayment
+	// Only an open round of a billing cycle has a ladder to decide about (and a dead mandate is cancelled whatever the reason);
+	// elsewhere this only picks the analytics event, which a gateway-side failure does not get.
+	counts := f.Category != models.FailureCategoryGatewayUnavailable
+	if c.CycleNumber > 0 && roundOpen && !f.MandateDead {
+		counts = countsTowardLadder(c, f)
+	}
+
 	a.Status = models.ChargeAttemptStatusDebitFailed
 	category := f.Category
 	a.FailureCategory = &category
 	a.FailureCode = utils.Truncate(f.Code, 255)
 	a.FailureDescription = f.Description
-	fx := Effects{Changed: true, PaymentFailed: f.Counts}
+	fx := Effects{Changed: true, PaymentFailed: counts}
 
 	// The authorization / one-time cycle has no retry ladder: the customer pays again or the sync cron closes it.
 	if c.CycleNumber == 0 {
 		fx.PaymentFailed = true
 		return fx
 	}
-	// A late failure on a mandate or cycle that already ended must not revive or re-label it.
-	if mandateEnded(m) || c.Status != models.BillingCycleStatusAwaitingPayment {
+	if !roundOpen {
 		return fx
 	}
 
@@ -216,8 +239,8 @@ func (e *Engine) OnChargeFailed(s State, f Failure) Effects {
 	switch {
 	case f.MandateDead:
 		fx.MandateCancelled = e.cancelMandate(m, c)
-	case !f.Counts:
-		// Gateway-side failure: does not use up one of the counted attempts and does not reduce the next amount. The replacement
+	case !counts:
+		// Temporary failure: does not use up one of the counted attempts and does not reduce the next amount. The replacement
 		// attempt reuses the number and is created by the next notify run.
 		a.CountsTowardAttemptLimit = false
 		if c.CountedChargeAttempts > 0 {

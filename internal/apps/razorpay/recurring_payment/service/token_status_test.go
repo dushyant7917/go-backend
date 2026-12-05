@@ -169,8 +169,8 @@ func TestATokenAWebhookAlreadyEndedIsMovedOnNotSynced(t *testing.T) {
 }
 
 // An attempt rejected because the token cannot be billed does not count toward the ladder, but it must not use up the per-round
-// allowance of outage attempts: a later real Razorpay outage would otherwise start counting (and could retire the mandate).
-func TestATokenNotBillableAttemptDoesNotUseUpTheOutageAllowance(t *testing.T) {
+// allowance of written-off attempts: a later temporary failure would otherwise start counting (and could retire the mandate).
+func TestATokenNotBillableAttemptDoesNotUseUpTheWriteOffAllowance(t *testing.T) {
 	notBillable := models.PaymentAttempt{Status: models.PaymentAttemptStatusFailed, Metadata: utils.Metadata{metadataKeyTokenNotBillable: true}}
 	outage := models.PaymentAttempt{Status: models.PaymentAttemptStatusFailed, Metadata: utils.Metadata{metadataKeyNotCounted: true}}
 	counted := models.PaymentAttempt{Status: models.PaymentAttemptStatusFailed, Amount: 9900}
@@ -179,8 +179,8 @@ func TestATokenNotBillableAttemptDoesNotUseUpTheOutageAllowance(t *testing.T) {
 	if got := countedAttempts(all); got != 1 {
 		t.Errorf("only the real failure counts toward the ladder, got %d", got)
 	}
-	if got := outageAttempts(all); got != 1 {
-		t.Errorf("only the outage attempt uses the outage allowance, got %d", got)
+	if got := writtenOffAttempts(all); got != 1 {
+		t.Errorf("only the written-off attempt uses the allowance, got %d", got)
 	}
 	if got := failedCountedAmounts(all); len(got) != 1 {
 		t.Errorf("a not-billable attempt must not feed the Rs 99 retirement rule: %v", got)

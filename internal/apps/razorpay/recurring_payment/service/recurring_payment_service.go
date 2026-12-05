@@ -282,8 +282,9 @@ func scheduleRetry(billingCycle *models.BillingCycle, countedAttempts int, faile
 	billingCycle.NextAttemptAt = &nextRetry
 }
 
-// metadataKeyNotCounted marks a failed attempt that says nothing about the customer (Razorpay or the network failed, not
-// the payment): it does not count toward the end of the mandate and does not move the amount down the ladder.
+// metadataKeyNotCounted marks a failed attempt written off as temporary (see
+// rollingbilling.FailureCounts): it does not count toward the end of the mandate and does not move the amount down
+// the ladder.
 const metadataKeyNotCounted = "not_counted"
 
 // roundAttempts returns the attempts of a billing cycle (one round), with current (the attempt being processed right now,
@@ -307,19 +308,19 @@ func (s *recurringPaymentService) roundAttempts(billingCycleID uuid.UUID, curren
 }
 
 // metadataKeyTokenNotBillable marks a failed attempt rejected because the token cannot be billed at all (paused, cancelled or
-// expired at Razorpay): like metadataKeyNotCounted it does not count toward the ladder, but it is not an outage, so it does not use
-// up the per-round allowance of outage attempts (rollingbilling.MaxUncountedAttemptsPerRound).
+// expired at Razorpay): like metadataKeyNotCounted it does not count toward the ladder, but it is not a temporary failure, so it does
+// not use up the round's allowance of written-off attempts (rollingbilling.MaxUncountedAttemptsPerRound).
 const metadataKeyTokenNotBillable = "token_not_billable"
 
 // attemptCounts says whether an attempt counts toward the ladder and the end of the mandate: all do, except one that failed
-// for a reason that says nothing about the customer (metadataKeyNotCounted, metadataKeyTokenNotBillable).
+// written off as temporary (metadataKeyNotCounted) or rejected because the token cannot be billed (metadataKeyTokenNotBillable).
 func attemptCounts(a models.PaymentAttempt) bool {
 	return a.Metadata[metadataKeyNotCounted] != true && a.Metadata[metadataKeyTokenNotBillable] != true
 }
 
-// outageAttempts is how many of the attempts were written off as Razorpay's or the network's fault (metadataKeyNotCounted): the
-// ones that use up rollingbilling.MaxUncountedAttemptsPerRound.
-func outageAttempts(attempts []models.PaymentAttempt) int {
+// writtenOffAttempts is how many of the attempts were written off as temporary (metadataKeyNotCounted): the ones that use
+// up rollingbilling.MaxUncountedAttemptsPerRound.
+func writtenOffAttempts(attempts []models.PaymentAttempt) int {
 	n := 0
 	for _, a := range attempts {
 		if a.Metadata[metadataKeyNotCounted] == true {
@@ -327,6 +328,22 @@ func outageAttempts(attempts []models.PaymentAttempt) int {
 		}
 	}
 	return n
+}
+
+// writeOffAttempt writes off a failed attempt of an open round that does not count (rollingbilling.FailureCounts; failure is
+// its code and text): the attempt is marked not counted, the round is put up for the next nightly retry run (which repeats it
+// at the same step: the next attempt is a new attempt number, see ladderStep) and true is returned. The counterpart of
+// autopay's countsTowardLadder.
+func (s *recurringPaymentService) writeOffAttempt(pa *models.PaymentAttempt, bc *models.BillingCycle, now time.Time, failure string) bool {
+	if rollingbilling.FailureCounts(failure, writtenOffAttempts(s.roundAttempts(bc.ID, nil))) {
+		return false
+	}
+	if pa.Metadata == nil {
+		pa.Metadata = utils.Metadata{}
+	}
+	pa.Metadata[metadataKeyNotCounted] = true
+	bc.NextAttemptAt = &now
+	return true
 }
 
 // countedAttempts is how many of the attempts count (see attemptCounts).
@@ -476,20 +493,27 @@ func (s *recurringPaymentService) handlePaymentFailed(
 		paymentAttempt.ErrorDescription = errorDesc
 	}
 
+	// Only a billing round that is still open has anything to schedule: cycle 0 (the authorization) is never retried, and a
+	// late failure on a recurring payment or cycle that already ended (cancelled, expired, failed) is only recorded on the
+	// attempt (it must not relabel cancelled as expired or schedule a retry on a closed cycle).
+	roundOpen := billingCycle.CycleNumber > 0 && !recurringPaymentEnded(recurringPayment) && billingCycle.Status == models.BillingCycleStatusPending
+
+	// A failure that does not call for a lower amount is temporary: the attempt is written off and, as in autopay, no payment-failed event is sent
+	if roundOpen {
+		reason, _ := paymentEntity["error_reason"].(string)
+		failure := paymentAttempt.ErrorCode + " " + reason + " " + paymentAttempt.ErrorDescription
+		if s.writeOffAttempt(paymentAttempt, billingCycle, time.Now().UTC(), failure) {
+			return
+		}
+	}
+
 	// Emit PostHog event for payment failed
 	user, err := s.userRepo.FindByID(recurringPayment.UserID)
 	if err == nil {
 		s.async(func() { s.sendPostHogRecurringPaymentFailedEvent(recurringPayment, paymentAttempt, user) })
 	}
 
-	// Skip retry scheduling for authorization payment (cycle 0)
-	if billingCycle.CycleNumber == 0 {
-		return
-	}
-
-	// A late failure on a recurring payment or cycle that already ended (cancelled, expired, failed) is only recorded on
-	// the attempt: it must not relabel cancelled as expired or schedule a retry on a closed cycle.
-	if recurringPaymentEnded(recurringPayment) || billingCycle.Status != models.BillingCycleStatusPending {
+	if !roundOpen {
 		return
 	}
 
@@ -2340,19 +2364,10 @@ func (s *recurringPaymentService) handleRecurringPaymentError(
 		return fmt.Errorf("token not billable at Razorpay, its status was applied and the attempt not counted: %w", err)
 	} else if billingCycle.CycleNumber > 0 {
 		// Generic error on a billing cycle
-		stored := s.roundAttempts(billingCycle.ID, nil)
-		uncounted := outageAttempts(stored)
 		switch {
-		case isRetryableRazorpayError(err) && uncounted < rollingbilling.MaxUncountedAttemptsPerRound:
-			// Razorpay or the network failed (not the customer's payment): the attempt does not count toward ending the
-			// mandate (that would cancel a live token over an outage) and does not move the amount down the ladder (the next
-			// attempt is a new attempt number at the same step, see ladderStep); the next nightly retry run repeats it (the
-			// same rule as autopay's gateway_unavailable)
-			if pa.Metadata == nil {
-				pa.Metadata = utils.Metadata{}
-			}
-			pa.Metadata[metadataKeyNotCounted] = true
-			billingCycle.NextAttemptAt = &now
+		case s.writeOffAttempt(pa, billingCycle, now, errorCode+" "+errorDescription):
+			// temporary (it does not call for a lower amount): counting it would move the amount down and could cancel a live token over
+			// an outage
 		case s.roundIsOver(billingCycle, pa):
 			// the second failed attempt at Rs 99 ends the round and the mandate
 			failCycleAndExpire(billingCycle, recurringPayment)

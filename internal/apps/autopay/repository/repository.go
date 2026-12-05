@@ -642,7 +642,7 @@ func (r *repository) LockMandate(tx *gorm.DB, mandateID uuid.UUID) (*models.Auto
 	return &m, &c, nil
 }
 
-// CountNonCountedChargeAttempts counts the gateway_unavailable attempts of a cycle that have the given number, so a
+// CountNonCountedChargeAttempts counts the written-off (temporary failure) attempts of a cycle that have the given number, so a
 // replacement attempt that reuses the number still gets a unique merchant payment id.
 func (r *repository) CountNonCountedChargeAttempts(billingCycleID uuid.UUID, attemptNumber int) (int, error) {
 	var n int64

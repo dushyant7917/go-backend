@@ -28,3 +28,15 @@ func (m Metadata) Value() (driver.Value, error) {
 	}
 	return json.Marshal(m)
 }
+
+// Int reads the whole number stored under key: 0 when the key is absent or holds something else. A number read back from the
+// database is a float64, one set in memory is an int.
+func (m Metadata) Int(key string) int {
+	switch n := m[key].(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	}
+	return 0
+}

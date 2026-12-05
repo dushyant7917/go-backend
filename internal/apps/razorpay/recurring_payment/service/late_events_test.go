@@ -19,10 +19,17 @@ import (
 )
 
 // failingUserRepo makes every user lookup fail, which makes handlePaymentFailed skip its PostHog goroutine, so the
-// state transitions can be tested without any analytics wiring. Only FindByID is implemented.
-type failingUserRepo struct{ userRepo.UserRepository }
+// state transitions can be tested without any analytics wiring. Only FindByID is implemented. handlePaymentFailed looks the
+// user up only to send its payment-failed event, so lookups (when set) counts the events it would have sent.
+type failingUserRepo struct {
+	userRepo.UserRepository
+	lookups *int
+}
 
-func (failingUserRepo) FindByID(uuid.UUID) (*userModels.User, error) {
+func (r failingUserRepo) FindByID(uuid.UUID) (*userModels.User, error) {
+	if r.lookups != nil {
+		*r.lookups++
+	}
 	return nil, errors.New("no user")
 }
 
@@ -35,6 +42,9 @@ type attemptsRepo struct {
 func (r attemptsRepo) FindPaymentAttemptsByBillingCycle(uuid.UUID) ([]models.PaymentAttempt, error) {
 	return r.attempts, nil
 }
+
+// noMoney is a failure that counts straight away.
+const noMoney = "Insufficient balance in your account. Please add funds and try again."
 
 // failedAt returns stored failed attempts of the given amounts (what an earlier failure of the same round left behind).
 func failedAt(amounts ...int64) []models.PaymentAttempt {
@@ -57,7 +67,7 @@ func failedPaymentFixture(rpStatus models.RecurringPaymentStatus, cycleStatus mo
 }
 
 func TestHandlePaymentFailedTransitions(t *testing.T) {
-	payload := map[string]interface{}{"error_code": "BAD_REQUEST_ERROR"}
+	payload := map[string]interface{}{"error_code": "BAD_REQUEST_ERROR", "error_description": noMoney} // a failure that counts
 	svc := func(stored ...models.PaymentAttempt) *recurringPaymentService {
 		return &recurringPaymentService{userRepo: failingUserRepo{}, repo: attemptsRepo{attempts: stored}}
 	}
@@ -233,16 +243,16 @@ func TestAGatewayFailureDoesNotCountTowardEndingTheMandate(t *testing.T) {
 	newSvc := func(stored ...models.PaymentAttempt) *recurringPaymentService {
 		return &recurringPaymentService{userRepo: failingUserRepo{}, repo: &fakeRepoWithAttempts{stored: stored}}
 	}
-	run := func(svc *recurringPaymentService, err error, attempts int) (*models.PaymentAttempt, *models.BillingCycle, *models.RecurringPayment) {
+	run := func(svc *recurringPaymentService, err error, attempts int, description string) (*models.PaymentAttempt, *models.BillingCycle, *models.RecurringPayment) {
 		pa, bc, rp := failedPaymentFixture(models.RecurringPaymentStatusActive, models.BillingCycleStatusPending, attempts)
 		pa.Amount = 9900 // already at the floor
-		_ = svc.handleRecurringPaymentError(err, pa, bc, rp, "", "", nil)
+		_ = svc.handleRecurringPaymentError(err, pa, bc, rp, "", description, nil)
 		return pa, bc, rp
 	}
 	transient := errors.New("connection reset by peer") // not a Razorpay business error: retryable
 
 	// two earlier floor failures are stored; a third, gateway-caused failure must not end the mandate
-	pa, bc, rp := run(newSvc(failedAt(9900)...), transient, 3)
+	pa, bc, rp := run(newSvc(failedAt(9900)...), transient, 3, "")
 	if rp.Status != models.RecurringPaymentStatusActive || bc.Status != models.BillingCycleStatusPending {
 		t.Fatalf("a gateway failure ended the mandate: rp=%s cycle=%s", rp.Status, bc.Status)
 	}
@@ -262,9 +272,9 @@ func TestAGatewayFailureDoesNotCountTowardEndingTheMandate(t *testing.T) {
 		t.Fatal("a not-counted failed attempt must be skipped by the end-of-mandate check")
 	}
 
-	// a real decline (a Razorpay business error) still counts and, as the second one at Rs 99, ends the round
-	decline := &rzperrors.BadRequestError{Message: "payment declined"}
-	_, bc2, rp2 := run(newSvc(failedAt(9900)...), decline, 3)
+	// lack of money counts and, as the second failure at Rs 99, ends the round
+	decline := &rzperrors.BadRequestError{Message: noMoney}
+	_, bc2, rp2 := run(newSvc(failedAt(9900)...), decline, 3, noMoney)
 	if rp2.Status != models.RecurringPaymentStatusExpired || bc2.Status != models.BillingCycleStatusFailed || rp2.Metadata[rollingbilling.GatewayCancelPendingKey] != true {
 		t.Fatalf("the second counted failure at Rs 99 must end the mandate and flag the token: rp=%s cycle=%s meta=%v", rp2.Status, bc2.Status, rp2.Metadata)
 	}
@@ -365,5 +375,53 @@ func TestUncountedAttemptsPerRoundAreBounded(t *testing.T) {
 	_ = svc2.handleRecurringPaymentError(transient, pa2, bc2, rp2, "", "", nil)
 	if pa2.Metadata[metadataKeyNotCounted] != true {
 		t.Fatal("below the cap a gateway failure is written off")
+	}
+}
+
+func TestOnlyAFailureCallingForALowerAmountCountsStraightAway(t *testing.T) {
+	events := 0
+	floorFailure := failedAt(9900) // one counted failure at Rs 99 already: one more would end the mandate
+	fail := func(description string, stored []models.PaymentAttempt) (*models.PaymentAttempt, *models.BillingCycle, *models.RecurringPayment) {
+		pa, bc, rp := failedPaymentFixture(models.RecurringPaymentStatusActive, models.BillingCycleStatusPending, len(stored)+1)
+		pa.Amount = 9900
+		events = 0
+		svc := &recurringPaymentService{userRepo: failingUserRepo{lookups: &events}, repo: attemptsRepo{attempts: stored}}
+		svc.handlePaymentFailed(pa, bc, rp, map[string]interface{}{"error_code": "GATEWAY_ERROR", "error_description": description})
+		return pa, bc, rp
+	}
+
+	for _, description := range []string{
+		"Your UPI app is currently unavailable. Please try again in a few moments.",
+		"The payment request failed as the pre-debit notification was not sent to the customer",
+		"Your bank declined the payment. Please contact your bank.",
+		"",
+	} {
+		before := time.Now().UTC()
+		pa, bc, rp := fail(description, floorFailure)
+		if pa.Status != models.PaymentAttemptStatusFailed || pa.Metadata[metadataKeyNotCounted] != true || events != 0 {
+			t.Fatalf("%q: attempt=%s meta=%v events=%d", description, pa.Status, pa.Metadata, events)
+		}
+		if rp.Status != models.RecurringPaymentStatusActive || bc.Status != models.BillingCycleStatusPending || bc.NextAttemptAt == nil || bc.NextAttemptAt.Before(before) {
+			t.Fatalf("%q: rp=%s cycle=%s next=%v", description, rp.Status, bc.Status, bc.NextAttemptAt)
+		}
+	}
+
+	// one calling for a lower amount counts, sends the event and ends the round here
+	for _, description := range []string{noMoney, "Transaction failed due to insufficient funds.",
+		"Payment amount exceeds your bank's limit. Please try with a lower amount or contact your bank to increase the limit."} {
+		pa, _, rp := fail(description, floorFailure)
+		if !attemptCounts(*pa) || rp.Status != models.RecurringPaymentStatusExpired || events != 1 {
+			t.Fatalf("%q must count: rp=%s meta=%v events=%d", description, rp.Status, pa.Metadata, events)
+		}
+	}
+
+	// and so does anything else once the round has used up its allowance
+	used := failedAt(9900)
+	for i := 0; i < rollingbilling.MaxUncountedAttemptsPerRound; i++ {
+		used = append(used, models.PaymentAttempt{ID: uuid.New(), Status: models.PaymentAttemptStatusFailed, Amount: 9900, Metadata: utils.Metadata{metadataKeyNotCounted: true}})
+	}
+	pa, _, rp := fail("PSP NOT AVAILABLE", used)
+	if !attemptCounts(*pa) || rp.Status != models.RecurringPaymentStatusExpired || events != 1 {
+		t.Fatalf("past the limit it must count: rp=%s meta=%v events=%d", rp.Status, pa.Metadata, events)
 	}
 }

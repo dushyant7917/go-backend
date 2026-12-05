@@ -664,6 +664,41 @@ func TestRevokedMandateIsCancelledNotRetried(t *testing.T) {
 	}
 }
 
+func TestATemporaryFailureIsRetriedAtTheSameAmountUpToTheRoundLimit(t *testing.T) {
+	h := newHarness(t)
+	id := h.activeMandate()
+	a := h.firstCycleNotified(id)
+	amount, limit := a.Amount, rollingbilling.MaxUncountedAttemptsPerRound
+
+	// every notice of the round fails the same way; the count has to survive the trip through the database each night
+	seen := map[string]bool{}
+	for night := 1; night <= limit+1; night++ {
+		if a.Amount != amount || a.AttemptNumber != 1 || seen[a.MerchantPaymentID] {
+			t.Fatalf("night %d: want a new attempt 1 at %d, got %+v", night, amount, a)
+		}
+		seen[a.MerchantPaymentID] = true
+		if err := h.webhook("psp-"+a.MerchantPaymentID, gateway.Event{
+			Type: gateway.EventPreDebitNotificationFailed, MerchantPaymentID: a.MerchantPaymentID, FailureDescription: "PSP NOT AVAILABLE",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		failed := h.latestAttempt(id)
+		if excused := night <= limit; failed.Status != models.ChargeAttemptStatusDebitFailed || failed.CountsTowardAttemptLimit == excused {
+			t.Fatalf("night %d: %+v", night, failed)
+		}
+		if night <= limit {
+			h.advanceTo(h.now().Add(24 * time.Hour))
+			if err := h.svc.NotifyRetryAttempts(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			a = h.latestAttempt(id)
+		}
+	}
+	if c := h.cycleOf(h.latestAttempt(id)); c.CountedChargeAttempts != 1 || c.Metadata.Int(metadataKeyUncountedAttempts) != limit {
+		t.Fatalf("only the one past the limit counts: counted=%d metadata=%v", c.CountedChargeAttempts, c.Metadata)
+	}
+}
+
 func TestNotificationSendFailureIsResentBySyncThenFailsIntoTheLadder(t *testing.T) {
 	h := newHarness(t)
 	id := h.activeMandate()
