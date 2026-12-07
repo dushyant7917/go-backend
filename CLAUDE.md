@@ -54,6 +54,7 @@ Each feature lives under `internal/apps/<app>/` with four sub-packages:
 Apps:
 - **user** — user CRUD, metadata, profile pictures
 - **otp** — phone OTP (AuthKey provider in prod, no-op locally) and email OTP
+- **truecaller** — Truecaller OAuth (PKCE) phone verification for Android apps, a second way beside OTP (HTTP client in `pkg/truecaller`). `POST /api/v1/truecaller/verify` (`app_name`, `authorization_code`, `code_verifier`) exchanges the code with the app's client id and returns only `{country_code: "91", phone}`; like OTP verify it creates no user and issues no session, and on any error the app falls back to OTP. Only a verified Indian number is accepted, so the result matches how users are stored. Client ids are per app and environment (`GO_ENV`) in `truecaller_configs` (not secret, not encrypted), added with `POST /api/v1/truecaller-configs` (before CORS; create only, never overwrites, change by SQL). No tokens are stored and codes are never retried
 - **crush** — CrushConnect app (social matching)
 - **dailystory** — DailyStory app: image templates, image posters, news (RSS), news posters, profile pictures, subscription status aggregation
 - **wingwoman** — WingWoman app helper matching
@@ -119,6 +120,7 @@ Inactive (schedule disabled, manual dispatch only): `parse_news_rss`, `cleanup_o
 | Razorpay | `razorpay-go` SDK (old stack); `pkg/razorpay` raw HTTP client (unified autopay adapter) | Payments & subscriptions |
 | Cashfree | `pkg/cashfree` (`cashfree-pg/v6` SDK + raw HTTP), used by the autopay Cashfree adapter | UPI Autopay mandates; the SDK has no controlled notify/execute endpoints, so those use plain HTTP |
 | PhonePe | `pkg/phonepe` (raw HTTP, OAuth `O-Bearer` token), used by the autopay PhonePe adapter | UPI Autopay mandates via Standard Checkout (SDK order, notify, redeem); no Go SDK, token URL differs between sandbox and prod |
+| Truecaller | `pkg/truecaller` (raw HTTP) | OAuth phone verification (Android apps) |
 | Expo Push | `pkg/notification/expo_push.go` | Mobile push notifications |
 | PostHog | `pkg/analytics/posthog.go` | Product analytics |
 | Sentry | `getsentry/sentry-go` | Error tracking |

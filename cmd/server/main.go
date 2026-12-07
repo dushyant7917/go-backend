@@ -47,6 +47,9 @@ import (
 	"go-backend/internal/apps/sanskaar/hinducalendar"
 	sanskaarRepository "go-backend/internal/apps/sanskaar/repository"
 	sanskaarService "go-backend/internal/apps/sanskaar/service"
+	truecallerHandler "go-backend/internal/apps/truecaller/handler"
+	truecallerRepository "go-backend/internal/apps/truecaller/repository"
+	truecallerService "go-backend/internal/apps/truecaller/service"
 	userHandler "go-backend/internal/apps/user/handler"
 	userRepository "go-backend/internal/apps/user/repository"
 	userService "go-backend/internal/apps/user/service"
@@ -54,6 +57,7 @@ import (
 	"go-backend/internal/common/middleware"
 	"go-backend/internal/common/subscriptionstatus"
 	"go-backend/pkg/notification"
+	"go-backend/pkg/truecaller"
 
 	"github.com/gin-gonic/gin"
 	"github.com/inngest/inngestgo"
@@ -194,6 +198,11 @@ func main() {
 	phoneOTPH := otpHandler.NewPhoneOTPHandler(phoneOTPSvc)
 	emailOTPH := otpHandler.NewEmailOTPHandler(emailOTPSvc)
 
+	// Truecaller login: a second way to verify a phone number, beside OTP. Client ids are per app, stored in the DB.
+	truecallerH := truecallerHandler.New(truecallerService.New(
+		truecallerRepository.NewConfigRepository(db), truecaller.New(), env,
+	))
+
 	// Initialize DailyStory dependencies
 	imageTemplateRepo := dailystoryRepository.NewImageTemplateRepository(db)
 	imageTemplateSvc := dailystoryService.NewImageTemplateService(imageTemplateRepo)
@@ -304,6 +313,9 @@ func main() {
 	// PostHog config creation endpoint (before CORS middleware for admin access)
 	router.POST("/api/v1/posthog-configs", posthogConfigH.CreatePostHogConfig)
 
+	// Truecaller config creation endpoint (before CORS middleware for admin access)
+	router.POST("/api/v1/truecaller-configs", truecallerH.CreateConfig)
+
 	// Inngest function handler — server-to-server, no CORS needed
 	pushClient := notification.NewExpoPushClient()
 	waClient := notification.NewWhatsAppClient(
@@ -354,6 +366,9 @@ func main() {
 
 		// Register OTP routes
 		otpHandler.RegisterOTPRoutes(v1, phoneOTPH, emailOTPH)
+
+		// Register Truecaller verification routes
+		truecallerHandler.RegisterRoutes(v1, truecallerH)
 
 		// Register DailyStory routes
 		dailystoryHandler.RegisterImageTemplateRoutes(v1, imageTemplateH)
