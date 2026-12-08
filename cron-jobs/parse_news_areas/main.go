@@ -52,11 +52,11 @@ func getAreaCapLimit() int {
 	hour := time.Now().In(ist).Hour()
 	switch {
 	case hour >= 6 && hour < 9:
-		return 6
+		return 5
 	case hour >= 9 && hour < 12:
-		return 12
+		return 10
 	default:
-		return 20
+		return 15
 	}
 }
 
