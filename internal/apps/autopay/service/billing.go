@@ -218,12 +218,10 @@ func (s *Service) sendNotification(ctx context.Context, rg *ResolvedGateway, att
 			fmt.Printf("[autopay] notification of %s was rejected (%s) and the mandate is no longer usable at %s: its state was applied, the attempt is not counted\n", a.MerchantPaymentID, gatewayCode(callErr), rg.Config.Gateway)
 			return nil
 		}
-		s.events.NotificationSendFailed(m, a.Amount, gatewayCode(callErr))
 		return s.mutateAttempt(attemptID, func(st State) Effects {
 			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryNotificationFailed, Code: gatewayCode(callErr), Description: callErr.Error(), MandateDead: dead})
 		})
 	default: // transient / outcome unknown / rejected temporarily: leave it for the sync cron to re-send
-		s.events.NotificationSendFailed(m, a.Amount, gatewayCode(callErr))
 		return fmt.Errorf("send pre-debit notification for attempt %s (left for the sync run): %w", a.MerchantPaymentID, callErr)
 	}
 }
@@ -321,6 +319,9 @@ func (s *Service) debitAttempt(ctx context.Context, rg *ResolvedGateway, a model
 // afterDebitSubmission applies the outcome table: what a debit submission's result (after the 3 tries) means.
 func (s *Service) afterDebitSubmission(ctx context.Context, rg *ResolvedGateway, m *models.AutopayMandate, a *models.AutopayChargeAttempt, sub *gateway.DebitSubmission, callErr error) error {
 	code := gatewayCode(callErr)
+	if callErr != nil { // a released claim stores nothing on the attempt, so this line is its only trace
+		fmt.Printf("[autopay] debit submission of %s at %s returned an error (%s): %v\n", a.MerchantPaymentID, rg.Config.Gateway, code, callErr)
+	}
 	switch {
 	case callErr == nil:
 		return s.recordDebitSubmitted(a.ID, sub)
@@ -343,17 +344,14 @@ func (s *Service) afterDebitSubmission(ctx context.Context, rg *ResolvedGateway,
 				return Effects{Changed: true}
 			})
 		}
-		s.events.DebitSubmitFailed(m, a.Amount, code)
 		return s.mutateAttempt(a.ID, func(st State) Effects {
 			return s.engine.OnChargeFailed(st, Failure{Category: models.FailureCategoryRejectedPermanently, Code: code, Description: callErr.Error(), MandateDead: dead})
 		})
 
 	case gateway.IsKind(callErr, gateway.ErrorKindRejectedTemporarily):
-		s.events.DebitSubmitFailed(m, a.Amount, code)
 		return s.mutateAttempt(a.ID, func(st State) Effects { return s.temporaryRejection(st, code, callErr.Error()) })
 
 	case gateway.IsKind(callErr, gateway.ErrorKindTransient):
-		s.events.DebitSubmitFailed(m, a.Amount, code)
 		return s.mutateAttempt(a.ID, func(st State) Effects { return s.gatewayUnavailable(st, code, callErr.Error()) })
 
 	default: // outcome unknown (or a non-gateway error): verify with the gateway before deciding
@@ -823,7 +821,7 @@ func (s *Service) syncDebitResult(ctx context.Context, rg *ResolvedGateway, a mo
 func mergeEffects(a, b Effects) Effects {
 	out := Effects{
 		Changed: a.Changed || b.Changed, Charged: a.Charged || b.Charged, AuthorizationCompleted: a.AuthorizationCompleted || b.AuthorizationCompleted,
-		PaymentFailed: a.PaymentFailed || b.PaymentFailed, MandateCancelled: a.MandateCancelled || b.MandateCancelled,
+		MandateCancelled:      a.MandateCancelled || b.MandateCancelled,
 		LateSuccessCorrection: a.LateSuccessCorrection || b.LateSuccessCorrection, Alert: joinAlerts(a.Alert, b.Alert),
 	}
 	if b.Ignored != "" && !b.Changed && !a.Changed {

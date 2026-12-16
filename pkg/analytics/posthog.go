@@ -111,7 +111,6 @@ type RecurringPaymentEventProperties struct {
 	Amount       float64 // Amount in INR (not paise)
 	StateID      *string
 	LanguageCode *string
-	ErrorCode    *string
 }
 
 // ToProperties converts RecurringPaymentEventProperties to a map
@@ -127,9 +126,6 @@ func (p RecurringPaymentEventProperties) ToProperties() map[string]interface{} {
 	}
 	if p.LanguageCode != nil {
 		props["language_code"] = *p.LanguageCode
-	}
-	if p.ErrorCode != nil {
-		props["error_code"] = *p.ErrorCode
 	}
 
 	return props

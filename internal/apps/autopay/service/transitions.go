@@ -50,7 +50,6 @@ type Effects struct {
 	// Things to publish after the rows are saved (each is true only when the transition actually happened):
 	Charged                bool // a debit (or one-time payment) succeeded: purchase analytics
 	AuthorizationCompleted bool // the mandate became active: trial-started analytics
-	PaymentFailed          bool // a counted failure (or failed authorization): payment-failed analytics
 	MandateCancelled       bool // a live mandate was cancelled: cancelled analytics
 	LateSuccessCorrection  bool // debit_failed -> debit_succeeded
 
@@ -224,11 +223,10 @@ func (e *Engine) OnChargeFailed(s State, f Failure) Effects {
 	a.FailureCategory = &category
 	a.FailureCode = utils.Truncate(f.Code, 255)
 	a.FailureDescription = f.Description
-	fx := Effects{Changed: true, PaymentFailed: counts}
+	fx := Effects{Changed: true}
 
 	// The authorization / one-time cycle has no retry ladder: the customer pays again or the sync cron closes it.
 	if c.CycleNumber == 0 {
-		fx.PaymentFailed = true
 		return fx
 	}
 	if !roundOpen {

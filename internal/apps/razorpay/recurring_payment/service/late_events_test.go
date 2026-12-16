@@ -18,18 +18,13 @@ import (
 	"gorm.io/gorm"
 )
 
-// failingUserRepo makes every user lookup fail, which makes handlePaymentFailed skip its PostHog goroutine, so the
-// state transitions can be tested without any analytics wiring. Only FindByID is implemented. handlePaymentFailed looks the
-// user up only to send its payment-failed event, so lookups (when set) counts the events it would have sent.
+// failingUserRepo makes every user lookup fail, which makes handlePaymentCaptured skip its PostHog goroutine, so the
+// state transitions can be tested without any analytics wiring. Only FindByID is implemented.
 type failingUserRepo struct {
 	userRepo.UserRepository
-	lookups *int
 }
 
-func (r failingUserRepo) FindByID(uuid.UUID) (*userModels.User, error) {
-	if r.lookups != nil {
-		*r.lookups++
-	}
+func (failingUserRepo) FindByID(uuid.UUID) (*userModels.User, error) {
 	return nil, errors.New("no user")
 }
 
@@ -69,7 +64,7 @@ func failedPaymentFixture(rpStatus models.RecurringPaymentStatus, cycleStatus mo
 func TestHandlePaymentFailedTransitions(t *testing.T) {
 	payload := map[string]interface{}{"error_code": "BAD_REQUEST_ERROR", "error_description": noMoney} // a failure that counts
 	svc := func(stored ...models.PaymentAttempt) *recurringPaymentService {
-		return &recurringPaymentService{userRepo: failingUserRepo{}, repo: attemptsRepo{attempts: stored}}
+		return &recurringPaymentService{repo: attemptsRepo{attempts: stored}}
 	}
 
 	t.Run("a failure on schedule keeps the retry on the grid", func(t *testing.T) {
@@ -241,7 +236,7 @@ func TestHandlePaymentCapturedGrantsAccessAndSchedulesTheNextRoundSevenDaysLater
 // (a live token would be cancelled, irreversibly, over an outage) and must not move the amount down the ladder.
 func TestAGatewayFailureDoesNotCountTowardEndingTheMandate(t *testing.T) {
 	newSvc := func(stored ...models.PaymentAttempt) *recurringPaymentService {
-		return &recurringPaymentService{userRepo: failingUserRepo{}, repo: &fakeRepoWithAttempts{stored: stored}}
+		return &recurringPaymentService{repo: &fakeRepoWithAttempts{stored: stored}}
 	}
 	run := func(svc *recurringPaymentService, err error, attempts int, description string) (*models.PaymentAttempt, *models.BillingCycle, *models.RecurringPayment) {
 		pa, bc, rp := failedPaymentFixture(models.RecurringPaymentStatusActive, models.BillingCycleStatusPending, attempts)
@@ -327,7 +322,7 @@ func TestRetryAfterAnOutageIsANewAttemptNumberAtTheSameLadderStep(t *testing.T) 
 	}
 	for _, c := range cases {
 		repo := &fakeRepoWithAttempts{stored: c.stored}
-		svc := &recurringPaymentService{userRepo: failingUserRepo{}, repo: repo}
+		svc := &recurringPaymentService{repo: repo}
 		bc := &models.BillingCycle{ID: uuid.New(), ChargeAttempts: len(c.stored)}
 		if got := svc.ladderStep(bc); got != c.wantStep {
 			t.Errorf("%s: ladder step %d, want %d", c.name, got, c.wantStep)
@@ -336,7 +331,7 @@ func TestRetryAfterAnOutageIsANewAttemptNumberAtTheSameLadderStep(t *testing.T) 
 
 	// createRetryDBRecords: the attempt number is the next unused one, the amount comes from the step
 	repo := &fakeRepoWithAttempts{stored: []models.PaymentAttempt{failed(29900, nil), failed(29900, notCounted)}}
-	svc := &recurringPaymentService{userRepo: failingUserRepo{}, repo: repo}
+	svc := &recurringPaymentService{repo: repo}
 	bc := &models.BillingCycle{ID: uuid.New(), ChargeAttempts: 2}
 	rp := &models.RecurringPayment{ID: uuid.New(), MaxAmount: 29900}
 	step := svc.ladderStep(bc)
@@ -360,7 +355,7 @@ func TestUncountedAttemptsPerRoundAreBounded(t *testing.T) {
 	for i := 0; i < rollingbilling.MaxUncountedAttemptsPerRound; i++ {
 		stored = append(stored, models.PaymentAttempt{ID: uuid.New(), Status: models.PaymentAttemptStatusFailed, Amount: 9900, Metadata: notCounted})
 	}
-	svc := &recurringPaymentService{userRepo: failingUserRepo{}, repo: &fakeRepoWithAttempts{stored: stored}}
+	svc := &recurringPaymentService{repo: &fakeRepoWithAttempts{stored: stored}}
 	pa, bc, rp := failedPaymentFixture(models.RecurringPaymentStatusActive, models.BillingCycleStatusPending, len(stored)+1)
 	pa.Amount = 9900
 	_ = svc.handleRecurringPaymentError(transient, pa, bc, rp, "", "", nil)
@@ -369,7 +364,7 @@ func TestUncountedAttemptsPerRoundAreBounded(t *testing.T) {
 	}
 
 	// below the cap it is still written off
-	svc2 := &recurringPaymentService{userRepo: failingUserRepo{}, repo: &fakeRepoWithAttempts{stored: stored[:len(stored)-1]}}
+	svc2 := &recurringPaymentService{repo: &fakeRepoWithAttempts{stored: stored[:len(stored)-1]}}
 	pa2, bc2, rp2 := failedPaymentFixture(models.RecurringPaymentStatusActive, models.BillingCycleStatusPending, len(stored))
 	pa2.Amount = 9900
 	_ = svc2.handleRecurringPaymentError(transient, pa2, bc2, rp2, "", "", nil)
@@ -379,13 +374,11 @@ func TestUncountedAttemptsPerRoundAreBounded(t *testing.T) {
 }
 
 func TestOnlyAFailureCallingForALowerAmountCountsStraightAway(t *testing.T) {
-	events := 0
 	floorFailure := failedAt(9900) // one counted failure at Rs 99 already: one more would end the mandate
 	fail := func(description string, stored []models.PaymentAttempt) (*models.PaymentAttempt, *models.BillingCycle, *models.RecurringPayment) {
 		pa, bc, rp := failedPaymentFixture(models.RecurringPaymentStatusActive, models.BillingCycleStatusPending, len(stored)+1)
 		pa.Amount = 9900
-		events = 0
-		svc := &recurringPaymentService{userRepo: failingUserRepo{lookups: &events}, repo: attemptsRepo{attempts: stored}}
+		svc := &recurringPaymentService{repo: attemptsRepo{attempts: stored}}
 		svc.handlePaymentFailed(pa, bc, rp, map[string]interface{}{"error_code": "GATEWAY_ERROR", "error_description": description})
 		return pa, bc, rp
 	}
@@ -398,20 +391,20 @@ func TestOnlyAFailureCallingForALowerAmountCountsStraightAway(t *testing.T) {
 	} {
 		before := time.Now().UTC()
 		pa, bc, rp := fail(description, floorFailure)
-		if pa.Status != models.PaymentAttemptStatusFailed || pa.Metadata[metadataKeyNotCounted] != true || events != 0 {
-			t.Fatalf("%q: attempt=%s meta=%v events=%d", description, pa.Status, pa.Metadata, events)
+		if pa.Status != models.PaymentAttemptStatusFailed || pa.Metadata[metadataKeyNotCounted] != true {
+			t.Fatalf("%q: attempt=%s meta=%v", description, pa.Status, pa.Metadata)
 		}
 		if rp.Status != models.RecurringPaymentStatusActive || bc.Status != models.BillingCycleStatusPending || bc.NextAttemptAt == nil || bc.NextAttemptAt.Before(before) {
 			t.Fatalf("%q: rp=%s cycle=%s next=%v", description, rp.Status, bc.Status, bc.NextAttemptAt)
 		}
 	}
 
-	// one calling for a lower amount counts, sends the event and ends the round here
+	// one calling for a lower amount counts and ends the round here
 	for _, description := range []string{noMoney, "Transaction failed due to insufficient funds.",
 		"Payment amount exceeds your bank's limit. Please try with a lower amount or contact your bank to increase the limit."} {
 		pa, _, rp := fail(description, floorFailure)
-		if !attemptCounts(*pa) || rp.Status != models.RecurringPaymentStatusExpired || events != 1 {
-			t.Fatalf("%q must count: rp=%s meta=%v events=%d", description, rp.Status, pa.Metadata, events)
+		if !attemptCounts(*pa) || rp.Status != models.RecurringPaymentStatusExpired {
+			t.Fatalf("%q must count: rp=%s meta=%v", description, rp.Status, pa.Metadata)
 		}
 	}
 
@@ -421,7 +414,7 @@ func TestOnlyAFailureCallingForALowerAmountCountsStraightAway(t *testing.T) {
 		used = append(used, models.PaymentAttempt{ID: uuid.New(), Status: models.PaymentAttemptStatusFailed, Amount: 9900, Metadata: utils.Metadata{metadataKeyNotCounted: true}})
 	}
 	pa, _, rp := fail("PSP NOT AVAILABLE", used)
-	if !attemptCounts(*pa) || rp.Status != models.RecurringPaymentStatusExpired || events != 1 {
-		t.Fatalf("past the limit it must count: rp=%s meta=%v events=%d", rp.Status, pa.Metadata, events)
+	if !attemptCounts(*pa) || rp.Status != models.RecurringPaymentStatusExpired {
+		t.Fatalf("past the limit it must count: rp=%s meta=%v", rp.Status, pa.Metadata)
 	}
 }

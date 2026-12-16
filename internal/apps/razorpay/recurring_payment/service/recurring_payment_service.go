@@ -498,19 +498,13 @@ func (s *recurringPaymentService) handlePaymentFailed(
 	// attempt (it must not relabel cancelled as expired or schedule a retry on a closed cycle).
 	roundOpen := billingCycle.CycleNumber > 0 && !recurringPaymentEnded(recurringPayment) && billingCycle.Status == models.BillingCycleStatusPending
 
-	// A failure that does not call for a lower amount is temporary: the attempt is written off and, as in autopay, no payment-failed event is sent
+	// A failure that does not call for a lower amount is temporary: the attempt is written off, as in autopay
 	if roundOpen {
 		reason, _ := paymentEntity["error_reason"].(string)
 		failure := paymentAttempt.ErrorCode + " " + reason + " " + paymentAttempt.ErrorDescription
 		if s.writeOffAttempt(paymentAttempt, billingCycle, time.Now().UTC(), failure) {
 			return
 		}
-	}
-
-	// Emit PostHog event for payment failed
-	user, err := s.userRepo.FindByID(recurringPayment.UserID)
-	if err == nil {
-		s.async(func() { s.sendPostHogRecurringPaymentFailedEvent(recurringPayment, paymentAttempt, user) })
 	}
 
 	if !roundOpen {
@@ -573,14 +567,6 @@ func extractRazorpayError(err error) razorpayErrorInfo {
 	}
 
 	return info
-}
-
-// extractRazorpayErrorCodeFromInfo extracts error code pointer from errorInfo
-func extractRazorpayErrorCodeFromInfo(errorInfo razorpayErrorInfo) *string {
-	if errorInfo.Code == "" {
-		return nil
-	}
-	return &errorInfo.Code
 }
 
 // isTokenError checks if an error code indicates an invalid token
@@ -1849,11 +1835,10 @@ func (s *recurringPaymentService) processPendingBillingCycleRetry(rp models.Recu
 
 	newChargeAttempts := bc.ChargeAttempts + 1 // a new, never reused attempt number
 	step := s.ladderStep(bc)                   // the amount's step: attempts that were Razorpay's fault do not move it
-	user, err := s.userRepo.FindByID(rp.UserID)
-	if err != nil {
-		return fmt.Errorf("failed to find user: %w", err)
+	if err := s.requireUser(rp.UserID); err != nil {
+		return err
 	}
-	orderID, err := s.createRetryOrder(razorpayClient, &rp, bc, newChargeAttempts, step, user)
+	orderID, err := s.createRetryOrder(razorpayClient, &rp, bc, newChargeAttempts, step)
 	if err != nil {
 		errorInfo := extractRazorpayError(err)
 		return s.handleOrderCreationError(err, &rp, bc, errorInfo.Code)
@@ -1887,6 +1872,14 @@ func (s *recurringPaymentService) markBillingCycleAsFailed(bc *models.BillingCyc
 	return fmt.Errorf("two consecutive failed attempts at Rs %d reached for billing cycle", rollingbilling.FloorAmount/100)
 }
 
+// requireUser fails for a user who no longer exists (users are soft-deleted): no order is created for them.
+func (s *recurringPaymentService) requireUser(id uuid.UUID) error {
+	if _, err := s.userRepo.FindByID(id); err != nil {
+		return fmt.Errorf("failed to find user: %w", err)
+	}
+	return nil
+}
+
 // createRetryOrder creates a Razorpay order for retry
 func (s *recurringPaymentService) createRetryOrder(
 	razorpayClient *razorpay.Client,
@@ -1894,7 +1887,6 @@ func (s *recurringPaymentService) createRetryOrder(
 	bc *models.BillingCycle,
 	attemptNumber int,
 	ladderStep int,
-	user *userModels.User,
 ) (string, error) {
 	// Nil check to prevent panic
 	if bc.NextAttemptAt == nil {
@@ -1922,11 +1914,6 @@ func (s *recurringPaymentService) createRetryOrder(
 		return razorpayClient.Order.Create(orderData, nil)
 	})
 	if err != nil {
-		// Emit PostHog event for order creation failure
-		errorInfo := extractRazorpayError(err)
-		s.async(func() {
-			s.sendPostHogOrderCreationFailedEvent(rp, amount, extractRazorpayErrorCodeFromInfo(errorInfo), user)
-		})
 		return "", err
 	}
 
@@ -2037,9 +2024,8 @@ func (s *recurringPaymentService) processNewBillingCycleForPayment(rp models.Rec
 		return fmt.Errorf("next charge date (%s) is on or after mandate end_at (%s)", rp.NextChargeAt.Format(time.RFC3339), rp.EndAt.Format(time.RFC3339))
 	}
 
-	user, err := s.userRepo.FindByID(rp.UserID)
-	if err != nil {
-		return fmt.Errorf("failed to find user: %w", err)
+	if err := s.requireUser(rp.UserID); err != nil {
+		return err
 	}
 	// The order's payment_after and the cycle's next_attempt_at are never sooner than billingwindow.Min after the
 	// notice, even for a charge time that is already due (a missed night); the billing date (start_at) is unchanged.
@@ -2047,7 +2033,7 @@ func (s *recurringPaymentService) processNewBillingCycleForPayment(rp models.Rec
 		return fmt.Errorf("recurring payment next_charge_at is nil")
 	}
 	debitAt := billingwindow.EarliestDebit(time.Now().UTC(), *rp.NextChargeAt)
-	orderID, err := s.createNewCycleOrder(razorpayClient, &rp, nextCycleNumber, amount, debitAt, user)
+	orderID, err := s.createNewCycleOrder(razorpayClient, &rp, nextCycleNumber, amount, debitAt)
 	if err != nil {
 		errorInfo := extractRazorpayError(err)
 		return s.handleOrderCreationError(err, &rp, nil, errorInfo.Code)
@@ -2070,7 +2056,6 @@ func (s *recurringPaymentService) createNewCycleOrder(
 	cycleNumber int,
 	amount int64,
 	debitAt time.Time,
-	user *userModels.User,
 ) (string, error) {
 	// Nil check to prevent panic
 	if rp.NextChargeAt == nil {
@@ -2097,11 +2082,6 @@ func (s *recurringPaymentService) createNewCycleOrder(
 		return razorpayClient.Order.Create(orderData, nil)
 	})
 	if err != nil {
-		// Emit PostHog event for order creation failure
-		errorInfo := extractRazorpayError(err)
-		s.async(func() {
-			s.sendPostHogOrderCreationFailedEvent(rp, amount, extractRazorpayErrorCodeFromInfo(errorInfo), user)
-		})
 		return "", err
 	}
 
@@ -2251,10 +2231,6 @@ func (s *recurringPaymentService) createRazorpayRecurringPayment(pa models.Payme
 	})
 	if err != nil {
 		errorInfo := extractRazorpayError(err)
-		// Emit PostHog event for recurring payment creation failure
-		s.async(func() {
-			s.sendPostHogRecurringPaymentCreationFailedEvent(recurringPayment, pa.Amount, user, extractRazorpayErrorCodeFromInfo(errorInfo))
-		})
 		return s.handleRecurringPaymentError(err, &pa, billingCycle, recurringPayment, errorInfo.Code, errorInfo.Description, user)
 	}
 
@@ -2610,12 +2586,11 @@ func (s *recurringPaymentService) sendRecurringPaymentPostHogEvent(
 	recurringPayment *models.RecurringPayment,
 	user *userModels.User,
 	amountPaise int64,
-	errorCode *string,
 ) {
 	fmt.Printf("[PostHog] Processing %s event for recurring_payment: %s\n", eventName, recurringPayment.ID)
 
 	s.posthog.Publish(paymentanalytics.PostHogEvent{
-		Name: eventName, UserID: recurringPayment.UserID, AppName: recurringPayment.AppName, AmountPaise: amountPaise, ErrorCode: errorCode,
+		Name: eventName, UserID: recurringPayment.UserID, AppName: recurringPayment.AppName, AmountPaise: amountPaise,
 		EntityTag: "recurring_payment_id", EntityID: recurringPayment.ID.String(),
 	}, user)
 }
@@ -2626,7 +2601,7 @@ func (s *recurringPaymentService) sendPostHogRecurringPaymentStartedEvent(
 	paymentAttempt *models.PaymentAttempt,
 	user *userModels.User,
 ) {
-	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventTrialStarted, recurringPayment, user, paymentAttempt.Amount, nil)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventTrialStarted, recurringPayment, user, paymentAttempt.Amount)
 }
 
 // sendPostHogRecurringPaymentCapturedEvent sends SubscriptionCharged event to PostHog
@@ -2635,49 +2610,16 @@ func (s *recurringPaymentService) sendPostHogRecurringPaymentCapturedEvent(
 	paymentAttempt *models.PaymentAttempt,
 	user *userModels.User,
 ) {
-	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventSubscriptionCharged, recurringPayment, user, paymentAttempt.Amount, nil)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventSubscriptionCharged, recurringPayment, user, paymentAttempt.Amount)
 }
 
-// sendPostHogRecurringPaymentFailedEvent sends RecurringPaymentFailed event to PostHog
-func (s *recurringPaymentService) sendPostHogRecurringPaymentFailedEvent(
-	recurringPayment *models.RecurringPayment,
-	paymentAttempt *models.PaymentAttempt,
-	user *userModels.User,
-) {
-	var errorCode *string
-	if paymentAttempt.ErrorCode != "" {
-		errorCode = &paymentAttempt.ErrorCode
-	}
-	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventRecurringPaymentFailed, recurringPayment, user, paymentAttempt.Amount, errorCode)
-}
-
-// sendPostHogRecurringPaymentCreationFailedEvent sends RecurringPaymentCreationFailed event to PostHog
-func (s *recurringPaymentService) sendPostHogRecurringPaymentCreationFailedEvent(
-	recurringPayment *models.RecurringPayment,
-	amount int64,
-	user *userModels.User,
-	errorCode *string,
-) {
-	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventRecurringPaymentCreationFailed, recurringPayment, user, amount, errorCode)
-}
-
-// sendPostHogRecurringPaymentCancelledEvent sends SubscriptionCancelled event to PostHog (no error code)
+// sendPostHogRecurringPaymentCancelledEvent sends SubscriptionCancelled event to PostHog
 func (s *recurringPaymentService) sendPostHogRecurringPaymentCancelledEvent(
 	recurringPayment *models.RecurringPayment,
 	amount int64,
 	user *userModels.User,
 ) {
-	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventSubscriptionCancelled, recurringPayment, user, amount, nil)
-}
-
-// sendPostHogOrderCreationFailedEvent sends ORDER_CREATION_FAILED event to PostHog
-func (s *recurringPaymentService) sendPostHogOrderCreationFailedEvent(
-	recurringPayment *models.RecurringPayment,
-	amount int64,
-	errorCode *string,
-	user *userModels.User,
-) {
-	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventOrderCreationFailed, recurringPayment, user, amount, errorCode)
+	s.sendRecurringPaymentPostHogEvent(paymentanalytics.PostHogEventSubscriptionCancelled, recurringPayment, user, amount)
 }
 
 // ==================== One-Time Payment ====================

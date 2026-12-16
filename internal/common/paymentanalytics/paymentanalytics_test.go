@@ -227,8 +227,7 @@ func postHogFixture() (*PostHogPublisher, *fakePostHogSender, PostHogEvent) {
 		Configs: fakePostHogConfigs{cfg: &posthogModels.PostHogConfig{Host: "https://ph.example", APIKey: "key", IsActive: true}},
 		Client:  sender,
 	}
-	code := "BAD_REQUEST"
-	ev := PostHogEvent{Name: PostHogEventRecurringPaymentFailed, UserID: uuid.New(), AppName: constants.AppNameDailyStory, AmountPaise: 29900, ErrorCode: &code, EntityTag: "autopay_mandate_id", EntityID: "m-1"}
+	ev := PostHogEvent{Name: PostHogEventSubscriptionCharged, UserID: uuid.New(), AppName: constants.AppNameDailyStory, AmountPaise: 29900, EntityTag: "autopay_mandate_id", EntityID: "m-1"}
 	return p, sender, ev
 }
 
@@ -240,10 +239,10 @@ func TestPostHogPublishSendsTheEventWithItsProperties(t *testing.T) {
 		t.Fatalf("sent %d", len(sender.sent))
 	}
 	got := sender.sent[0]
-	if got.host != "https://ph.example" || got.key != "key" || got.event != PostHogEventRecurringPaymentFailed || got.distinctID != ev.UserID.String() {
+	if got.host != "https://ph.example" || got.key != "key" || got.event != PostHogEventSubscriptionCharged || got.distinctID != ev.UserID.String() {
 		t.Fatalf("sent %+v", got)
 	}
-	if got.props["amount"] != 299.0 || got.props["app_name"] != constants.AppNameDailyStory || got.props["error_code"] != "BAD_REQUEST" || got.props["state_id"] != "mh" || got.props["language_code"] != "hi" {
+	if got.props["amount"] != 299.0 || got.props["app_name"] != constants.AppNameDailyStory || got.props["state_id"] != "mh" || got.props["language_code"] != "hi" {
 		t.Fatalf("props = %v", got.props)
 	}
 }

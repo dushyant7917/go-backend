@@ -207,9 +207,6 @@ func (s *Service) publish(fx Effects, st State) {
 	case fx.Charged && st.Attempt != nil && st.Cycle != nil:
 		s.events.Charged(st.Mandate, st.Attempt, st.Cycle, loadUser())
 	}
-	if fx.PaymentFailed && st.Attempt != nil {
-		s.events.PaymentFailed(st.Mandate, st.Attempt, loadUser())
-	}
 	if fx.MandateCancelled && st.Mandate != nil {
 		amount := st.Mandate.MaxDebitAmount
 		if st.Cycle != nil {

@@ -21,10 +21,7 @@ import (
 type EventPublisher interface {
 	AuthorizationCompleted(m *models.AutopayMandate, a *models.AutopayChargeAttempt, user *userModels.User)
 	Charged(m *models.AutopayMandate, a *models.AutopayChargeAttempt, c *models.AutopayBillingCycle, user *userModels.User)
-	PaymentFailed(m *models.AutopayMandate, a *models.AutopayChargeAttempt, user *userModels.User)
 	Cancelled(m *models.AutopayMandate, amount int64, user *userModels.User)
-	NotificationSendFailed(m *models.AutopayMandate, amount int64, errorCode string)
-	DebitSubmitFailed(m *models.AutopayMandate, amount int64, errorCode string)
 	Wait()
 }
 
@@ -35,12 +32,8 @@ func (NopEventPublisher) AuthorizationCompleted(*models.AutopayMandate, *models.
 }
 func (NopEventPublisher) Charged(*models.AutopayMandate, *models.AutopayChargeAttempt, *models.AutopayBillingCycle, *userModels.User) {
 }
-func (NopEventPublisher) PaymentFailed(*models.AutopayMandate, *models.AutopayChargeAttempt, *userModels.User) {
-}
-func (NopEventPublisher) Cancelled(*models.AutopayMandate, int64, *userModels.User)    {}
-func (NopEventPublisher) NotificationSendFailed(*models.AutopayMandate, int64, string) {}
-func (NopEventPublisher) DebitSubmitFailed(*models.AutopayMandate, int64, string)      {}
-func (NopEventPublisher) Wait()                                                        {}
+func (NopEventPublisher) Cancelled(*models.AutopayMandate, int64, *userModels.User) {}
+func (NopEventPublisher) Wait()                                                     {}
 
 // UserFinder loads users for analytics.
 type UserFinder interface {
@@ -89,7 +82,7 @@ func (p *analyticsPublisher) AuthorizationCompleted(m *models.AutopayMandate, a 
 	mc, amount, clientIP := *m, a.Amount, paymentanalytics.ClientIP(m.Metadata) // read now: the copy shares the map
 	p.async(func() {
 		p.registerMetaEvent(&mc, amount, "StartTrial", fmt.Sprintf("%s Recurring Payment", mc.AppName), clientIP, user)
-		p.sendPostHogEvent(paymentanalytics.PostHogEventTrialStarted, &mc, amount, user, nil)
+		p.sendPostHogEvent(paymentanalytics.PostHogEventTrialStarted, &mc, amount, user)
 	})
 }
 
@@ -97,41 +90,13 @@ func (p *analyticsPublisher) Charged(m *models.AutopayMandate, a *models.Autopay
 	mc, amount, cycle, clientIP := *m, a.Amount, c.CycleNumber, paymentanalytics.ClientIP(m.Metadata) // read now: the copy shares the map
 	p.async(func() {
 		p.registerMetaEvent(&mc, amount, "Purchase", fmt.Sprintf("%s Recurring Payment - Cycle %d", mc.AppName, cycle), clientIP, user)
-		p.sendPostHogEvent(paymentanalytics.PostHogEventSubscriptionCharged, &mc, amount, user, nil)
-	})
-}
-
-func (p *analyticsPublisher) PaymentFailed(m *models.AutopayMandate, a *models.AutopayChargeAttempt, user *userModels.User) {
-	mc, amount, code := *m, a.Amount, a.FailureCode
-	p.async(func() {
-		p.sendPostHogEvent(paymentanalytics.PostHogEventRecurringPaymentFailed, &mc, amount, user, optionalCode(code))
+		p.sendPostHogEvent(paymentanalytics.PostHogEventSubscriptionCharged, &mc, amount, user)
 	})
 }
 
 func (p *analyticsPublisher) Cancelled(m *models.AutopayMandate, amount int64, user *userModels.User) {
 	mc := *m
-	p.async(func() { p.sendPostHogEvent(paymentanalytics.PostHogEventSubscriptionCancelled, &mc, amount, user, nil) })
-}
-
-func (p *analyticsPublisher) NotificationSendFailed(m *models.AutopayMandate, amount int64, errorCode string) {
-	mc := *m
-	p.async(func() {
-		p.sendPostHogEvent(paymentanalytics.PostHogEventOrderCreationFailed, &mc, amount, nil, optionalCode(errorCode))
-	})
-}
-
-func (p *analyticsPublisher) DebitSubmitFailed(m *models.AutopayMandate, amount int64, errorCode string) {
-	mc := *m
-	p.async(func() {
-		p.sendPostHogEvent(paymentanalytics.PostHogEventRecurringPaymentCreationFailed, &mc, amount, nil, optionalCode(errorCode))
-	})
-}
-
-func optionalCode(code string) *string {
-	if code == "" {
-		return nil
-	}
-	return &code
+	p.async(func() { p.sendPostHogEvent(paymentanalytics.PostHogEventSubscriptionCancelled, &mc, amount, user) })
 }
 
 // registerMetaEvent records a meta_events row (the pixel-dedup anchor) and sends it to Meta CAPI.
@@ -142,9 +107,9 @@ func (p *analyticsPublisher) registerMetaEvent(m *models.AutopayMandate, amount 
 	}, user)
 }
 
-func (p *analyticsPublisher) sendPostHogEvent(eventName string, m *models.AutopayMandate, amount int64, user *userModels.User, errorCode *string) {
+func (p *analyticsPublisher) sendPostHogEvent(eventName string, m *models.AutopayMandate, amount int64, user *userModels.User) {
 	p.posthog.Publish(paymentanalytics.PostHogEvent{
-		Name: eventName, UserID: m.UserID, AppName: m.AppName, AmountPaise: amount, ErrorCode: errorCode,
+		Name: eventName, UserID: m.UserID, AppName: m.AppName, AmountPaise: amount,
 		EntityTag: "autopay_mandate_id", EntityID: m.ID.String(),
 	}, user)
 }

@@ -24,12 +24,9 @@ import (
 
 // PostHog event names.
 const (
-	PostHogEventTrialStarted                   = "TrialStarted"
-	PostHogEventSubscriptionCharged            = "SubscriptionCharged"
-	PostHogEventRecurringPaymentFailed         = "RecurringPaymentFailed"
-	PostHogEventSubscriptionCancelled          = "SubscriptionCancelled"
-	PostHogEventOrderCreationFailed            = "OrderCreationFailed"            // the pre-debit notification / order call failed
-	PostHogEventRecurringPaymentCreationFailed = "RecurringPaymentCreationFailed" // the debit submission call failed
+	PostHogEventTrialStarted          = "TrialStarted"
+	PostHogEventSubscriptionCharged   = "SubscriptionCharged"
+	PostHogEventSubscriptionCancelled = "SubscriptionCancelled"
 )
 
 // UserFinder loads a user, for events whose caller has none at hand.

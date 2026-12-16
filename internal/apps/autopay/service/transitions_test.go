@@ -108,7 +108,7 @@ func TestNotificationFailureEntersTheRetryLadder(t *testing.T) {
 	e := newEngine()
 	s := newState(models.ChargeAttemptStatusAwaitingNotification)
 	fx := e.OnPreDebitNotificationFailed(s, "PDN_REJECTED", noMoney)
-	if !fx.Changed || !fx.PaymentFailed {
+	if !fx.Changed {
 		t.Fatalf("fx = %+v", fx)
 	}
 	if s.Attempt.Status != models.ChargeAttemptStatusDebitFailed || *s.Attempt.FailureCategory != models.FailureCategoryNotificationFailed {
@@ -321,7 +321,7 @@ func TestCountedFailureSchedulesTheNextRetryAtThreeDayIntervals(t *testing.T) {
 	for counted, wantDays := range map[int]int{1: 3, 2: 6, 3: 9} {
 		s := stateAtAttempt(models.ChargeAttemptStatusDebitSubmitted, counted) // 299, 199, 99: the first failure at the floor does not end it
 		fx := e.OnChargeFailed(s, Failure{Category: models.FailureCategoryRejectedPermanently, Code: "INSUFFICIENT_FUNDS"})
-		if !fx.PaymentFailed || !fx.Changed {
+		if !fx.Changed {
 			t.Fatalf("fx = %+v", fx)
 		}
 		if want := s.Cycle.StartAt.AddDate(0, 0, wantDays); !s.Cycle.NextChargeAttemptAt.Equal(want) {
@@ -423,8 +423,8 @@ func TestGatewayUnavailableFailureDoesNotUseUpAnAttemptOrReduceTheAmount(t *test
 	s := newState(models.ChargeAttemptStatusDebitSubmitted)
 	s.Cycle.CountedChargeAttempts = 3
 	fx := e.OnChargeFailed(s, Failure{Category: models.FailureCategoryGatewayUnavailable, Code: "503"})
-	if !fx.Changed || fx.PaymentFailed {
-		t.Fatalf("a gateway outage is not a customer payment failure: %+v", fx)
+	if !fx.Changed {
+		t.Fatalf("a gateway outage must still be applied: %+v", fx)
 	}
 	if s.Attempt.CountsTowardAttemptLimit || s.Cycle.CountedChargeAttempts != 2 {
 		t.Fatalf("must not count: attempt.counts=%v counted=%d", s.Attempt.CountsTowardAttemptLimit, s.Cycle.CountedChargeAttempts)
@@ -456,8 +456,8 @@ func TestATemporaryFailureDoesNotUseUpAnAttemptOrReduceTheAmount(t *testing.T) {
 		}
 		s := stateAtAttempt(status, 3)
 		fx := fail(s)
-		if !fx.Changed || fx.PaymentFailed {
-			t.Fatalf("%s: written off, no payment-failed event: %+v", name, fx)
+		if !fx.Changed {
+			t.Fatalf("%s: the failure must be applied: %+v", name, fx)
 		}
 		if s.Attempt.CountsTowardAttemptLimit || s.Cycle.CountedChargeAttempts != 2 {
 			t.Fatalf("%s: must not count: counts=%v counted=%d", name, s.Attempt.CountsTowardAttemptLimit, s.Cycle.CountedChargeAttempts)
@@ -473,7 +473,7 @@ func TestAFailureCallingForALowerAmountCountsStraightAway(t *testing.T) {
 	for _, reason := range []string{noMoney, "DEBIT FAILED | Insufficient Funds In Customer (Remitter) Account", "DEBIT FAILED | Per Transaction Limit Exceeded As Set By Remitting Member"} {
 		s := newState(models.ChargeAttemptStatusDebitSubmitted)
 		fx := e.OnChargeFailed(s, permanentFailure("payment_failed", reason))
-		if !fx.PaymentFailed || !s.Attempt.CountsTowardAttemptLimit || s.Cycle.CountedChargeAttempts != 1 || len(s.Cycle.Metadata) != 0 {
+		if !fx.Changed || !s.Attempt.CountsTowardAttemptLimit || s.Cycle.CountedChargeAttempts != 1 || len(s.Cycle.Metadata) != 0 {
 			t.Fatalf("%q: fx=%+v counted=%d metadata=%v", reason, fx, s.Cycle.CountedChargeAttempts, s.Cycle.Metadata)
 		}
 	}
@@ -485,7 +485,7 @@ func TestTemporaryFailuresAreWrittenOffOnlyAFewTimesPerRound(t *testing.T) {
 	// one short of the limit, as read back from the database (JSON numbers are float64)
 	s := stateAtAttempt(models.ChargeAttemptStatusAwaitingNotification, 2)
 	s.Cycle.Metadata = utils.Metadata{metadataKeyUncountedAttempts: float64(limit - 1)}
-	if fx := e.OnPreDebitNotificationFailed(s, "", "Psp Not Available"); fx.PaymentFailed || s.Cycle.Metadata[metadataKeyUncountedAttempts] != limit {
+	if fx := e.OnPreDebitNotificationFailed(s, "", "Psp Not Available"); s.Attempt.CountsTowardAttemptLimit || s.Cycle.Metadata[metadataKeyUncountedAttempts] != limit {
 		t.Fatalf("the last written off: fx=%+v metadata=%v", fx, s.Cycle.Metadata)
 	}
 	// at the limit the next one counts, whatever its kind (a gateway outage included)
@@ -493,7 +493,7 @@ func TestTemporaryFailuresAreWrittenOffOnlyAFewTimesPerRound(t *testing.T) {
 		s = stateAtAttempt(models.ChargeAttemptStatusAwaitingNotification, 2)
 		s.Cycle.Metadata = utils.Metadata{metadataKeyUncountedAttempts: float64(limit)}
 		fx := e.OnChargeFailed(s, Failure{Category: category, Description: "Psp Not Available"})
-		if !fx.PaymentFailed || !s.Attempt.CountsTowardAttemptLimit || s.Cycle.CountedChargeAttempts != 2 || *s.Attempt.FailureCategory != category {
+		if !fx.Changed || !s.Attempt.CountsTowardAttemptLimit || s.Cycle.CountedChargeAttempts != 2 || *s.Attempt.FailureCategory != category {
 			t.Fatalf("%s beyond the limit counts: fx=%+v attempt=%+v", category, fx, s.Attempt)
 		}
 		if want := rollingbilling.NextRetryAfter(s.Cycle.StartAt, 2, t0); !s.Cycle.NextChargeAttemptAt.Equal(want) {
@@ -553,7 +553,7 @@ func TestAuthorizationFailureHasNoRetryLadder(t *testing.T) {
 	s.Cycle.CycleNumber = 0
 	s.Mandate.Status = models.MandateStatusAwaitingAuthorization
 	fx := e.OnChargeFailed(s, Failure{Category: models.FailureCategoryRejectedPermanently, Description: noMoney})
-	if !fx.PaymentFailed || s.Cycle.Status != models.BillingCycleStatusAwaitingPayment || s.Mandate.Status != models.MandateStatusAwaitingAuthorization {
+	if !fx.Changed || s.Cycle.Status != models.BillingCycleStatusAwaitingPayment || s.Mandate.Status != models.MandateStatusAwaitingAuthorization {
 		t.Fatalf("cycle 0 failure must only mark the attempt: %+v cycle=%s mandate=%s", fx, s.Cycle.Status, s.Mandate.Status)
 	}
 }

@@ -29,7 +29,6 @@ type PostHogEvent struct {
 	UserID      uuid.UUID
 	AppName     string
 	AmountPaise int64
-	ErrorCode   *string
 	// EntityTag and EntityID name the payment record in Sentry reports ("recurring_payment_id" or "autopay_mandate_id").
 	EntityTag, EntityID string
 }
@@ -44,7 +43,7 @@ func (p *PostHogPublisher) Publish(ev PostHogEvent, user *userModels.User) {
 	stateID, languageCode := stateAndLanguageCode(resolveUser(user, p.FindUser, ev.UserID, "PostHog"), ev.AppName)
 	props := analytics.RecurringPaymentEventProperties{
 		UserID: ev.UserID, AppName: ev.AppName, Amount: float64(ev.AmountPaise) / 100.0,
-		StateID: stateID, LanguageCode: languageCode, ErrorCode: ev.ErrorCode,
+		StateID: stateID, LanguageCode: languageCode,
 	}
 	if err := p.Client.SendEvent(cfg.Host, cfg.APIKey, ev.Name, ev.UserID.String(), props.ToProperties()); err != nil {
 		fmt.Printf("[PostHog ERROR] Failed to send %s event: %v\n", ev.Name, err)
