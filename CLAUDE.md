@@ -53,7 +53,7 @@ Each feature lives under `internal/apps/<app>/` with four sub-packages:
 
 Apps:
 - **user** — user CRUD, metadata, profile pictures
-- **otp** — phone OTP (AuthKey provider in prod, no-op locally) and email OTP
+- **otp** — phone OTP (2Factor or AuthKey provider in prod, by which env vars are set; no-op locally) and email OTP. The apps show the `error` string of `POST /otp/phone` to the user as it is, so the handler never returns provider text: providers wrap `ErrInvalidPhone` (400, not sent to Sentry), `ErrProviderUnavailable` (503, retried once, 8 s per attempt) or `ErrProviderMisconfigured` (500) and the handler maps them to fixed messages; the vendor's text stays in the error sent to Sentry
 - **truecaller** — Truecaller OAuth (PKCE) phone verification for Android apps, a second way beside OTP (HTTP client in `pkg/truecaller`). `POST /api/v1/truecaller/verify` (`app_name`, `authorization_code`, `code_verifier`) exchanges the code with the app's client id and returns only `{country_code: "91", phone}`; like OTP verify it creates no user and issues no session, and on any error the app falls back to OTP. Only a verified Indian number is accepted, so the result matches how users are stored. Client ids are per app and environment (`GO_ENV`) in `truecaller_configs` (not secret, not encrypted), added with `POST /api/v1/truecaller-configs` (before CORS; create only, never overwrites, change by SQL). No tokens are stored and codes are never retried
 - **crush** — CrushConnect app (social matching)
 - **dailystory** — DailyStory app: image templates, image posters, news (RSS), news posters, profile pictures, subscription status aggregation

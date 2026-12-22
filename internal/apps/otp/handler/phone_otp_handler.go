@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"go-backend/internal/apps/otp/models"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+const genericOTPError = "Something went wrong. Please try again."
 
 // PhoneOTPHandler handles HTTP endpoints for Phone OTP
 type PhoneOTPHandler struct {
@@ -30,7 +33,16 @@ func (h *PhoneOTPHandler) CreateOrUpdateOTP(c *gin.Context) {
 
 	otp, err := h.service.CreateOrUpdateOTP(req)
 	if err != nil {
-		commonResponse.Error(c, http.StatusInternalServerError, err, err.Error())
+		// The apps show this message to the user as it is, so it never carries the provider's text; that stays in the
+		// error sent to Sentry.
+		switch {
+		case errors.Is(err, service.ErrInvalidPhone):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Please enter a valid phone number"})
+		case errors.Is(err, service.ErrProviderUnavailable):
+			commonResponse.Error(c, http.StatusServiceUnavailable, err, "We couldn't send the OTP right now. Please try again in a minute.")
+		default:
+			commonResponse.Error(c, http.StatusInternalServerError, err, genericOTPError)
+		}
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"data": otp})
@@ -46,15 +58,11 @@ func (h *PhoneOTPHandler) VerifyOTP(c *gin.Context) {
 
 	resp, err := h.service.VerifyOTP(req)
 	if err != nil {
-		status := http.StatusInternalServerError
 		if err.Error() == "otp not found" {
-			status = http.StatusNotFound
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
 		}
-		if status == http.StatusInternalServerError {
-			commonResponse.Error(c, status, err, err.Error())
-		} else {
-			c.JSON(status, gin.H{"error": err.Error()})
-		}
+		commonResponse.Error(c, http.StatusInternalServerError, err, genericOTPError)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": resp})
