@@ -157,6 +157,9 @@ jobs:
           MODAL_ENQUEUE_URL_4: ${{ secrets.MODAL_ENQUEUE_URL_4 }}
           MODAL_PROXY_AUTH_TOKEN_ID_4: ${{ secrets.MODAL_PROXY_AUTH_TOKEN_ID_4 }}
           MODAL_PROXY_AUTH_TOKEN_SECRET_4: ${{ secrets.MODAL_PROXY_AUTH_TOKEN_SECRET_4 }}
+          MODAL_ENQUEUE_URL_5: ${{ secrets.MODAL_ENQUEUE_URL_5 }}
+          MODAL_PROXY_AUTH_TOKEN_ID_5: ${{ secrets.MODAL_PROXY_AUTH_TOKEN_ID_5 }}
+          MODAL_PROXY_AUTH_TOKEN_SECRET_5: ${{ secrets.MODAL_PROXY_AUTH_TOKEN_SECRET_5 }}
         run: |
           cd cron-jobs/generate_news_media
           go run main.go

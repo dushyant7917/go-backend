@@ -26,7 +26,7 @@ const (
 	retryBaseDelay   = 2 * time.Second
 
 	// Modal credential sets are read from MODAL_*_1 .. MODAL_*_<modalAccountCount>.
-	modalAccountCount = 4
+	modalAccountCount = 5
 )
 
 // modalAccount is one Modal workspace's enqueue endpoint and proxy auth credentials.

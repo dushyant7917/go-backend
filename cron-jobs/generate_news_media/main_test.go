@@ -1,10 +1,13 @@
 package main
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+)
 
 func TestAccountForChunkRoundRobin(t *testing.T) {
-	accounts := []modalAccount{{name: "1"}, {name: "2"}, {name: "3"}, {name: "4"}}
-	want := []string{"1", "2", "3", "4", "1", "2", "3", "4", "1", "2"}
+	accounts := []modalAccount{{name: "1"}, {name: "2"}, {name: "3"}, {name: "4"}, {name: "5"}}
+	want := []string{"1", "2", "3", "4", "5", "1", "2", "3", "4", "5", "1", "2"}
 	for i, w := range want {
 		if got := accountForChunk(accounts, i).name; got != w {
 			t.Errorf("chunk %d: got account %s, want %s", i, got, w)
@@ -30,9 +33,9 @@ func setModalEnv(t *testing.T, n string, url, key, secret string) {
 }
 
 func TestLoadModalAccounts(t *testing.T) {
-	// Start from a clean slate for all four sets.
-	for _, n := range []string{"1", "2", "3", "4"} {
-		setModalEnv(t, n, "", "", "")
+	// Start from a clean slate for every supported set.
+	for n := 1; n <= modalAccountCount; n++ {
+		setModalEnv(t, strconv.Itoa(n), "", "", "")
 	}
 
 	t.Run("none configured", func(t *testing.T) {
