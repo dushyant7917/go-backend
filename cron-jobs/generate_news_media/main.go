@@ -27,6 +27,12 @@ const (
 
 	// Modal credential sets are read from MODAL_*_1 .. MODAL_*_<modalAccountCount>.
 	modalAccountCount = 5
+
+	// TEMPORARY (added 2026-12-23): send every request to this one Modal account
+	// instead of rotating across all configured accounts. Revert at the end of
+	// December 2026: set it to "" (or delete it, selectModalAccounts and its call
+	// in main) to go back to the round-robin.
+	onlyModalAccount = "5"
 )
 
 // modalAccount is one Modal workspace's enqueue endpoint and proxy auth credentials.
@@ -52,6 +58,10 @@ func main() {
 	}
 
 	accounts, err := loadModalAccounts()
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	accounts, err = selectModalAccounts(accounts, onlyModalAccount)
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -139,6 +149,22 @@ func loadModalAccounts() ([]modalAccount, error) {
 		return nil, fmt.Errorf("no Modal account configured: set MODAL_ENQUEUE_URL_1, MODAL_PROXY_AUTH_TOKEN_ID_1 and MODAL_PROXY_AUTH_TOKEN_SECRET_1 (up to _%d)", modalAccountCount)
 	}
 	return accounts, nil
+}
+
+// selectModalAccounts narrows accounts to the one named only. An empty only
+// keeps them all. It fails if that account is not configured, rather than
+// silently falling back to the others. Part of the TEMPORARY single-account
+// override (see onlyModalAccount).
+func selectModalAccounts(accounts []modalAccount, only string) ([]modalAccount, error) {
+	if only == "" {
+		return accounts, nil
+	}
+	for _, a := range accounts {
+		if a.name == only {
+			return []modalAccount{a}, nil
+		}
+	}
+	return nil, fmt.Errorf("required Modal account %s is not configured", only)
 }
 
 // accountForChunk returns the account for the given zero-based chunk index,

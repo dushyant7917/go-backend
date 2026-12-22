@@ -25,6 +25,28 @@ func TestAccountForChunkFewerAccounts(t *testing.T) {
 	}
 }
 
+func TestSelectModalAccounts(t *testing.T) {
+	accounts := []modalAccount{{name: "1"}, {name: "3"}, {name: "5"}}
+
+	t.Run("keeps only the named account", func(t *testing.T) {
+		got, err := selectModalAccounts(accounts, "5")
+		if err != nil || len(got) != 1 || got[0].name != "5" {
+			t.Fatalf("got %+v, %v; want only account 5", got, err)
+		}
+	})
+	t.Run("empty keeps all", func(t *testing.T) {
+		got, err := selectModalAccounts(accounts, "")
+		if err != nil || len(got) != 3 {
+			t.Fatalf("got %+v, %v; want all 3 accounts", got, err)
+		}
+	})
+	t.Run("missing account is an error", func(t *testing.T) {
+		if _, err := selectModalAccounts(accounts, "2"); err == nil {
+			t.Fatal("expected error when the named account is not configured")
+		}
+	})
+}
+
 func setModalEnv(t *testing.T, n string, url, key, secret string) {
 	t.Helper()
 	t.Setenv("MODAL_ENQUEUE_URL_"+n, url)
