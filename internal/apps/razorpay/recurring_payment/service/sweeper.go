@@ -18,7 +18,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Two steps of every reconcile_payments run (12:55 AM IST, before the retry / new-cycle notice crons, and 5:20 AM IST, after
+// Two steps of every reconcile_payments run (12:55 AM IST, before the retry / new-cycle notice crons, and 5:15 AM IST, after
 // them: a payment healed then is noticed the following night). Both are idempotent and bounded, so running twice is harmless:
 //
 //  1. HealStaleSchedules: the stale-schedule sweeper. The notice crons only select a payment whose date lies in

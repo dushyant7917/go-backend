@@ -63,7 +63,7 @@ type RecurringPaymentService interface {
 	ChargePendingPayments() error    // Cron C: Charge pending payment attempts via Razorpay SDK
 	ReconcilePayments() error        // Cron D: Sync state from Razorpay for missed webhooks
 
-	// Steps of every reconcile_payments run (12:55 and 5:20 AM IST; see sweeper.go)
+	// Steps of every reconcile_payments run (12:55 and 5:15 AM IST; see sweeper.go)
 	RefreshTokenStatuses() error // sync the Razorpay token status of the payments tonight's crons are about to notify or debit
 	HealStaleSchedules() error   // put payments the notice crons can never pick up back on schedule
 	CancelRetiredTokens() error  // cancel, at Razorpay, the tokens of payments we expired ourselves

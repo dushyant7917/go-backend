@@ -3,7 +3,7 @@ name: Reconcile Payments
 on:
   # Triggered externally on schedule via cron-job.org — GitHub's native `schedule:`
   # trigger was delayed by 1-10h and has been removed. See CRON_SCHEDULE.md.
-  # Cron-job.org schedule: "25 19 * * *" (12:55 AM IST), "50 23 * * *" (5:20 AM IST), each 10 min after an Autopay Sync From Gateway run
+  # Cron-job.org schedule: "25 19 * * *" (12:55 AM IST), "45 23 * * *" (5:15 AM IST); the first is 10 min after an Autopay Sync From Gateway run, the second is 5 min after it so it does not start at the same minute as the 5:20 Autopay Debit run
   workflow_dispatch:
 
 concurrency:

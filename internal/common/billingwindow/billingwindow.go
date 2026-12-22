@@ -3,8 +3,9 @@
 // nowhere else.
 //
 // The daily schedule this window is built around (cron-job.org, UTC; IST is +5:30). These are the unified autopay
-// times; the old Razorpay crons run 10 minutes after each of them (reconcile 12:55 and 5:20, retry 1:20,
-// process 1:25, charge 3:40 and 5:30 AM IST), which keeps every notice-to-debit gap identical:
+// times; the old Razorpay crons run 10 minutes after each of them (reconcile 12:55, retry 1:20,
+// process 1:25, charge 3:40 and 5:30 AM IST), which keeps every notice-to-debit gap identical; the one exception is the
+// 2nd reconcile, at 5:15 (5 minutes after the sync, so it does not share a minute with the 5:20 debit run):
 //
 //	Reconcile/Sync (Cron D)     19:15  (12:45 AM IST)
 //	Retry failed cycles (Cron B)19:40  ( 1:10 AM IST)

@@ -124,7 +124,7 @@ func (s *recurringPaymentService) refreshTokenStatusesAt(now time.Time) error {
 	name := "RefreshTokenStatuses"
 	windowStart, windowEnd := billingwindow.Bounds(now)
 
-	// the notice crons run once a night: after them (the 5:20 AM run) there is nothing left to notify tonight, and Bounds has moved
+	// the notice crons run once a night: after them (the 5:15 AM run) there is nothing left to notify tonight, and Bounds has moved
 	// on to tomorrow's window, which tomorrow's first run covers
 	var newCycles, retries []models.RecurringPayment
 	var err1, err2 error
