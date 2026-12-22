@@ -37,6 +37,9 @@ func New(svc AutopayService) *Handler { return &Handler{svc: svc} }
 
 // respondServiceError maps service errors to HTTP statuses.
 func respondServiceError(c *gin.Context, op string, err error) {
+	if commonResponse.ClientGone(c, op, err) {
+		return
+	}
 	log.Printf("[%s] error: %v", op, err)
 	switch {
 	case errors.Is(err, service.ErrInvalidRequest):

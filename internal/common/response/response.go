@@ -1,12 +1,32 @@
 package response
 
 import (
+	"context"
+	"errors"
+	"log"
 	"net/http"
 
 	"github.com/getsentry/sentry-go"
 	sentrygin "github.com/getsentry/sentry-go/gin"
 	"github.com/gin-gonic/gin"
 )
+
+// StatusClientClosedRequest is the nginx convention for a request whose client hung up before the answer. Nobody reads
+// the response; the status only keeps access logs honest.
+const StatusClientClosedRequest = 499
+
+// ClientGone handles an error caused by the caller hanging up (the app closed the connection or timed out), not by the
+// service or an upstream being down. It is true only when err is a cancellation AND the request's own context is done,
+// so an upstream timeout or an internal cancel is still an ordinary failure. When it is true it logs one line, answers
+// 499 and does not report to Sentry; the caller must return. op names the operation in the log.
+func ClientGone(c *gin.Context, op string, err error) bool {
+	if err == nil || !errors.Is(err, context.Canceled) || c.Request.Context().Err() == nil {
+		return false
+	}
+	log.Printf("[%s] client disconnected before the answer: %v", op, err)
+	c.AbortWithStatusJSON(StatusClientClosedRequest, gin.H{"error": "client closed request"})
+	return true
+}
 
 // Error sends an error response and captures 5xx errors in Sentry.
 // Use this instead of c.JSON() for error responses to ensure errors are reported.

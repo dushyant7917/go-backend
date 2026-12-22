@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"go-backend/internal/apps/truecaller/service"
+	"go-backend/internal/common/response"
 	"go-backend/pkg/truecaller"
 
 	"github.com/getsentry/sentry-go"
@@ -36,30 +38,9 @@ func TestVerifyFailureReporting(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Only the request data is checked: the rest of an event quotes source lines, including this test's own.
 			var bodies []string
-			sentryClient, err := sentry.NewClient(sentry.ClientOptions{
-				BeforeSend: func(e *sentry.Event, _ *sentry.EventHint) *sentry.Event {
-					bodies = append(bodies, e.Request.Data)
-					return nil
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-
 			var logged bytes.Buffer
-			log.SetOutput(&logged)
-			t.Cleanup(func() { log.SetOutput(os.Stderr) })
-
-			gin.SetMode(gin.TestMode)
-			router := gin.New()
-			router.Use(sentrygin.New(sentrygin.Options{Repanic: true}))
-			RegisterRoutes(router.Group("/api/v1"), New(service.New(&fakeRepo{}, &tt.client, "prod")))
-
 			body := `{"app_name":"App","authorization_code":"c","code_verifier":"v"}`
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/truecaller/verify", strings.NewReader(body))
-			req = req.WithContext(sentry.SetHubOnContext(req.Context(), sentry.NewHub(sentryClient, sentry.NewScope())))
-			w := httptest.NewRecorder()
-			router.ServeHTTP(w, req)
+			w := verifyWithSentry(t, context.Background(), &tt.client, body, &logged, func(e *sentry.Event) { bodies = append(bodies, e.Request.Data) })
 
 			if w.Code != tt.status || len(bodies) != tt.events {
 				t.Fatalf("status = %d, want %d; Sentry events = %d, want %d", w.Code, tt.status, len(bodies), tt.events)
@@ -74,4 +55,54 @@ func TestVerifyFailureReporting(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The app hanging up mid-verify is not a Truecaller outage: 499, logged, never sent to Sentry. The same cancellation
+// with the request still alive stays a 502 and is reported.
+func TestVerifyClientGoneIsNotReported(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ctxDone bool
+		status  int
+		events  int
+	}{"client hung up": {true, response.StatusClientClosedRequest, 0}, "request alive": {false, http.StatusBadGateway, 1}} {
+		t.Run(name, func(t *testing.T) {
+			events := 0
+			ctx, cancel := context.WithCancel(context.Background())
+			if tc.ctxDone {
+				cancel()
+			}
+			defer cancel()
+			body := `{"app_name":"App","authorization_code":"c","code_verifier":"v"}`
+			w := verifyWithSentry(t, ctx, &fakeClient{tokenErr: context.Canceled}, body, &bytes.Buffer{}, func(*sentry.Event) { events++ })
+
+			if w.Code != tc.status || events != tc.events {
+				t.Fatalf("status = %d, want %d; Sentry events = %d, want %d", w.Code, tc.status, events, tc.events)
+			}
+		})
+	}
+}
+
+// verifyWithSentry posts body to /truecaller/verify under ctx with a Sentry hub whose events go to onEvent (and are
+// dropped), and returns the response. Everything the handler logs is written to logged.
+func verifyWithSentry(t *testing.T, ctx context.Context, client *fakeClient, body string, logged *bytes.Buffer, onEvent func(*sentry.Event)) *httptest.ResponseRecorder {
+	t.Helper()
+	sentryClient, err := sentry.NewClient(sentry.ClientOptions{
+		BeforeSend: func(e *sentry.Event, _ *sentry.EventHint) *sentry.Event { onEvent(e); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(sentrygin.New(sentrygin.Options{Repanic: true}))
+	RegisterRoutes(router.Group("/api/v1"), New(service.New(&fakeRepo{}, client, "prod")))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/truecaller/verify", strings.NewReader(body))
+	req = req.WithContext(sentry.SetHubOnContext(ctx, sentry.NewHub(sentryClient, sentry.NewScope())))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w
 }

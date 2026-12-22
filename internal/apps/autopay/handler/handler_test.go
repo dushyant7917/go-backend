@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"go-backend/internal/apps/autopay/service"
+	commonResponse "go-backend/internal/common/response"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -84,9 +86,14 @@ func TestRoutesRegisterWithoutConflictAndResolve(t *testing.T) {
 	}
 }
 
-func TestCreateValidationAndStatusMapping(t *testing.T) {
-	valid := `{"user_id":"` + uuid.New().String() + `","app_name":"app","gateway":"razorpay","payment_type":"recurring",
+// validCreateBody is a create request the handler accepts, for the given gateway name.
+func validCreateBody(gateway string) string {
+	return `{"user_id":"` + uuid.New().String() + `","app_name":"app","gateway":"` + gateway + `","payment_type":"recurring",
 	"authorization_amount":100,"max_debit_amount":29900,"start_at":"` + time.Now().Add(72*time.Hour).UTC().Format(time.RFC3339) + `","billing_frequency":"monthly"}`
+}
+
+func TestCreateValidationAndStatusMapping(t *testing.T) {
+	valid := validCreateBody("razorpay")
 
 	svc := &stubService{}
 	r := newRouter(svc)
@@ -153,5 +160,31 @@ func TestWebhookBodyIsCapped(t *testing.T) {
 	newRouter(svc).ServeHTTP(w, req)
 	if w.Code != http.StatusRequestEntityTooLarge || svc.gotBody != nil {
 		t.Fatalf("an oversized unauthenticated body must be rejected before it reaches the service: code=%d", w.Code)
+	}
+}
+
+// A caller that hangs up mid-request is answered 499 and never reaches Sentry as a "gateway unavailable" 503; the same
+// error with the request still alive stays a 503.
+func TestCreateClientGoneIsNotGatewayUnavailable(t *testing.T) {
+	valid := validCreateBody("cashfree")
+	err := fmt.Errorf("%w: create mandate: %w", service.ErrGatewayUnavailable, context.Canceled)
+	r := newRouter(&stubService{createErr: err})
+
+	for name, tc := range map[string]struct {
+		ctxDone bool
+		want    int
+	}{"client hung up": {true, commonResponse.StatusClientClosedRequest}, "request alive": {false, http.StatusServiceUnavailable}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if tc.ctxDone {
+			cancel()
+		}
+		req := httptest.NewRequest("POST", "/api/v1/autopay", bytes.NewBufferString(valid)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		cancel()
+		if w.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d", name, w.Code, tc.want)
+		}
 	}
 }

@@ -267,15 +267,16 @@ func (s *Service) persistNew(m *models.AutopayMandate, c *models.AutopayBillingC
 	})
 }
 
-// mapGatewayError turns an adapter error into one the HTTP layer understands.
+// mapGatewayError turns an adapter error into one the HTTP layer understands. The cause stays wrapped (%w), so the
+// handler can still see that a call failed because the caller hung up (context.Canceled).
 func mapGatewayError(what string, err error) error {
 	if kind, ok := gateway.KindOf(err); ok {
 		switch kind {
 		case gateway.ErrorKindRejectedPermanently, gateway.ErrorKindRejectedTemporarily, gateway.ErrorKindMandateInvalid:
-			return fmt.Errorf("%w: %s: %v", ErrInvalidRequest, what, err)
+			return fmt.Errorf("%w: %s: %w", ErrInvalidRequest, what, err)
 		}
 	}
-	return fmt.Errorf("%w: %s: %v", ErrGatewayUnavailable, what, err)
+	return fmt.Errorf("%w: %s: %w", ErrGatewayUnavailable, what, err)
 }
 
 // ==================== Verify / cancel / read ====================

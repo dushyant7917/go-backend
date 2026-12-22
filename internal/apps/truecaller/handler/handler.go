@@ -69,9 +69,12 @@ func (h *Handler) Verify(c *gin.Context) {
 }
 
 // respondVerifyError sends the status for a Verify error. Every failure is logged, which is how a setup problem (wrong
-// client id, missing scope, no config) shows up. Only 5xx also go to Sentry, through response.Error: anyone can cause a
-// 4xx with a junk code.
+// client id, missing scope, no config) shows up. A caller that hung up is answered 499 and not reported. Only 5xx also
+// go to Sentry, through response.Error: anyone can cause a 4xx with a junk code.
 func respondVerifyError(c *gin.Context, appName string, err error) {
+	if response.ClientGone(c, fmt.Sprintf("truecaller verify app %q", appName), err) { // the app hung up: not an outage, nothing to report
+		return
+	}
 	status, message := http.StatusInternalServerError, "failed to verify with truecaller"
 	switch {
 	case errors.Is(err, service.ErrNotConfigured):
