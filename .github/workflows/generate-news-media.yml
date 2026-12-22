@@ -31,7 +31,8 @@ jobs:
         env:
           GO_ENV: ${{ secrets.GO_ENV }}
           DB_HOST: ${{ secrets.DB_HOST }}
-          DB_PORT: ${{ secrets.DB_PORT }}
+          DB_SESSION_POOLER_PORT: ${{ secrets.DB_SESSION_POOLER_PORT }}
+          DB_TRANSACTION_POOLER_PORT: ${{ secrets.DB_TRANSACTION_POOLER_PORT }}
           DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DB_NAME: ${{ secrets.DB_NAME }}

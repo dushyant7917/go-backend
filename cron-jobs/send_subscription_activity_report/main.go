@@ -106,14 +106,7 @@ func main() {
 	replyTo := utils.GetEnv("GMAIL_REPLY_TO", gmailFrom)
 
 	// 2. Connect to the database with the cron pool profile
-	dbConfig := database.Config{
-		Host:     utils.GetEnv("DB_HOST", "localhost"),
-		Port:     utils.GetEnv("DB_PORT", "5432"),
-		User:     utils.GetEnv("DB_USER", "postgres"),
-		Password: utils.GetEnv("DB_PASSWORD", ""),
-		DBName:   utils.GetEnv("DB_NAME", "gobackend"),
-		SSLMode:  utils.GetEnv("DB_SSL_MODE", "disable"),
-	}
+	dbConfig := database.ConfigFromEnv()
 
 	db, err := database.NewCronConnection(dbConfig)
 	if err != nil {

@@ -19,6 +19,30 @@ services:
       retries: 5
     restart: unless-stopped
 
+  # Local stand-in for Supabase's transaction-mode pooler, so local runs exercise the same code path as prod:
+  #   DB_SESSION_POOLER_PORT=5432            straight to Postgres (migrations, psql)
+  #   DB_TRANSACTION_POOLER_PORT=6543        through this PgBouncer (the server and the crons)
+  # Prepared statements are switched off, like on the real pooler, so anything that relies on them fails here too.
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: go_backend_pgbouncer
+    environment:
+      DB_HOST: postgres
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: go_backend
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      DEFAULT_POOL_SIZE: 15
+      MAX_CLIENT_CONN: 200
+      MAX_PREPARED_STATEMENTS: 0
+    ports:
+      - "127.0.0.1:6543:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres_data:
     driver: local

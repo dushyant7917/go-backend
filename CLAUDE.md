@@ -78,7 +78,7 @@ Apps:
 
 **Environment-sensitive behavior**: `GO_ENV=prod` activates the real AuthKey SMS provider; any other value uses a no-op provider that only logs the OTP. Razorpay uses test/live keys based on the config record's environment field.
 
-**Database connections**: Use `database.NewConnection()` for the web server and `database.NewCronConnection()` for cron jobs — they have different pool profiles (`ServerPoolProfile` vs `CronPoolProfile`).
+**Database connections**: Use `database.NewConnection()` for the web server and `database.NewCronConnection()` for cron jobs — they have different pool profiles (`ServerPoolProfile` vs `CronPoolProfile`). Build their config with `database.ConfigFromEnv()`, the only place the `DB_*` env vars are read (never call `GetEnv("DB_...")` elsewhere). `DB_SESSION_POOLER_PORT` is the Supabase session-mode pooler (5432; the only port goose reads). If `DB_TRANSACTION_POOLER_PORT` (6543) is set, both constructors connect there instead and use pgx's simple protocol (`database.withTransactionPooler`): no named prepared statements, so a transaction may run on any backend and the 200-client limit applies instead of the pool size. Unset means session mode, unchanged. Consequence for models: a `driver.Valuer` for a `jsonb` column must return `utils.JSONValue(v)` (see its comment). Locally `docker-compose.yml` also runs a PgBouncer (`go_backend_pgbouncer`, transaction mode, prepared statements off, host port 6543) in front of the dev Postgres, so `.env.local` can set both ports like prod and exercise the same code path.
 
 **Encryption**: Sensitive values (e.g. Razorpay secrets) are encrypted at rest using AES via `pkg/secure/crypto.go`. Requires `ENCRYPTION_KEY` env var (16, 24, or 32 chars).
 

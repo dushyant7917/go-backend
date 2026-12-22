@@ -453,14 +453,7 @@ func main() {
 	}
 	log.Printf("[%s] Semantic dedup: enabled=%t threshold=%.2f window=%s\n", timestamp, semanticDedupEnabled, semanticDedupThreshold, semanticDedupWindow)
 
-	dbConfig := database.Config{
-		Host:     utils.GetEnv("DB_HOST", "localhost"),
-		Port:     utils.GetEnv("DB_PORT", "5432"),
-		User:     utils.GetEnv("DB_USER", "postgres"),
-		Password: utils.GetEnv("DB_PASSWORD", ""),
-		DBName:   utils.GetEnv("DB_NAME", "gobackend"),
-		SSLMode:  utils.GetEnv("DB_SSL_MODE", "disable"),
-	}
+	dbConfig := database.ConfigFromEnv()
 
 	db, err := database.NewCronConnection(dbConfig)
 	if err != nil {

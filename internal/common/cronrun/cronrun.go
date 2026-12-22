@@ -36,14 +36,7 @@ func Run(name string, job func(db *gorm.DB, env string) error) {
 		}
 	}
 
-	db, err := database.NewCronConnection(database.Config{
-		Host:     utils.GetEnv("DB_HOST", "localhost"),
-		Port:     utils.GetEnv("DB_PORT", "5432"),
-		User:     utils.GetEnv("DB_USER", "postgres"),
-		Password: utils.GetEnv("DB_PASSWORD", ""),
-		DBName:   utils.GetEnv("DB_NAME", "gobackend"),
-		SSLMode:  utils.GetEnv("DB_SSL_MODE", "disable"),
-	})
+	db, err := database.NewCronConnection(database.ConfigFromEnv())
 	if err != nil {
 		fail(name, "connect to database", err)
 	}

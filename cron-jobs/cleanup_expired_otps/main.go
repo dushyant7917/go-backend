@@ -42,14 +42,7 @@ func main() {
 		days = n
 	}
 
-	db, err := database.NewCronConnection(database.Config{
-		Host:     utils.GetEnv("DB_HOST", "localhost"),
-		Port:     utils.GetEnv("DB_PORT", "5432"),
-		User:     utils.GetEnv("DB_USER", "postgres"),
-		Password: utils.GetEnv("DB_PASSWORD", ""),
-		DBName:   utils.GetEnv("DB_NAME", "gobackend"),
-		SSLMode:  utils.GetEnv("DB_SSL_MODE", "disable"),
-	})
+	db, err := database.NewCronConnection(database.ConfigFromEnv())
 	if err != nil {
 		log.Fatalf("✗ Failed to connect to database: %v", err)
 	}

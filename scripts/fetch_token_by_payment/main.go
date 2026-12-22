@@ -34,14 +34,7 @@ func main() {
 	}
 
 	// Connect to database
-	dbConfig := database.Config{
-		Host:     utils.GetEnv("DB_HOST", "localhost"),
-		Port:     utils.GetEnv("DB_PORT", "5432"),
-		User:     utils.GetEnv("DB_USER", "postgres"),
-		Password: utils.GetEnv("DB_PASSWORD", ""),
-		DBName:   utils.GetEnv("DB_NAME", "gobackend"),
-		SSLMode:  utils.GetEnv("DB_SSL_MODE", "disable"),
-	}
+	dbConfig := database.ConfigFromEnv()
 
 	db, err := database.NewCronConnection(dbConfig)
 	if err != nil {

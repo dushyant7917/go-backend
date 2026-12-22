@@ -46,9 +46,9 @@ func (c *TemplateConfig) Scan(value interface{}) error {
 	return json.Unmarshal(bytes, c)
 }
 
-// Value implements the driver.Valuer interface for TemplateConfig
+// Value implements the driver.Valuer interface for TemplateConfig.
 func (c TemplateConfig) Value() (driver.Value, error) {
-	return json.Marshal(c)
+	return utils.JSONValue(c)
 }
 
 // ImageTemplate represents an image template in the database

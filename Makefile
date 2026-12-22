@@ -32,15 +32,15 @@ docker-clean: ## Stop and remove PostgreSQL database with volumes
 
 migrate-up: ## Run all pending migrations
 	@echo "Running migrations..."
-	@bash -c 'set -a; if [ -f .env.$(GO_ENV) ]; then source .env.$(GO_ENV); fi; if [ -f .env ]; then source .env; fi; set +a; goose -dir migrations postgres "host=$$DB_HOST port=$$DB_PORT user=$$DB_USER password=$$DB_PASSWORD dbname=$$DB_NAME sslmode=$$DB_SSL_MODE" up'
+	@bash -c 'set -a; if [ -f .env.$(GO_ENV) ]; then source .env.$(GO_ENV); fi; if [ -f .env ]; then source .env; fi; set +a; goose -dir migrations postgres "host=$$DB_HOST port=$$DB_SESSION_POOLER_PORT user=$$DB_USER password=$$DB_PASSWORD dbname=$$DB_NAME sslmode=$$DB_SSL_MODE" up'
 
 migrate-down: ## Rollback the last migration
 	@echo "Rolling back migration..."
-	@bash -c 'set -a; if [ -f .env.$(GO_ENV) ]; then source .env.$(GO_ENV); fi; if [ -f .env ]; then source .env; fi; set +a; goose -dir migrations postgres "host=$$DB_HOST port=$$DB_PORT user=$$DB_USER password=$$DB_PASSWORD dbname=$$DB_NAME sslmode=$$DB_SSL_MODE" down'
+	@bash -c 'set -a; if [ -f .env.$(GO_ENV) ]; then source .env.$(GO_ENV); fi; if [ -f .env ]; then source .env; fi; set +a; goose -dir migrations postgres "host=$$DB_HOST port=$$DB_SESSION_POOLER_PORT user=$$DB_USER password=$$DB_PASSWORD dbname=$$DB_NAME sslmode=$$DB_SSL_MODE" down'
 
 migrate-status: ## Check migration status
 	@echo "Migration status..."
-	@bash -c 'set -a; if [ -f .env.$(GO_ENV) ]; then source .env.$(GO_ENV); fi; if [ -f .env ]; then source .env; fi; set +a; goose -dir migrations postgres "host=$$DB_HOST port=$$DB_PORT user=$$DB_USER password=$$DB_PASSWORD dbname=$$DB_NAME sslmode=$$DB_SSL_MODE" status'
+	@bash -c 'set -a; if [ -f .env.$(GO_ENV) ]; then source .env.$(GO_ENV); fi; if [ -f .env ]; then source .env; fi; set +a; goose -dir migrations postgres "host=$$DB_HOST port=$$DB_SESSION_POOLER_PORT user=$$DB_USER password=$$DB_PASSWORD dbname=$$DB_NAME sslmode=$$DB_SSL_MODE" status'
 
 migrate-create: ## Create a new migration file (usage: make migrate-create NAME=migration_name)
 	@if [ -z "$(NAME)" ]; then \

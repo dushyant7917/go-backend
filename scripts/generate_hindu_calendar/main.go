@@ -165,9 +165,10 @@ func uploadIcons(icons map[string]string, yes bool) error {
 		return errors.New("R2_SANSKAAR_BUCKET_NAME environment variable is required")
 	}
 
+	dbConfig := database.ConfigFromEnv()
 	if env == "prod" && !yes {
 		fmt.Printf("About to upload %d icons to R2 bucket %q (GO_ENV=prod, DB %s/%s).\nType \"prod\" to continue: ",
-			len(icons), bucket, utils.GetEnv("DB_HOST", "localhost"), utils.GetEnv("DB_NAME", "gobackend"))
+			len(icons), bucket, dbConfig.Host, dbConfig.DBName)
 		answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 		if strings.TrimSpace(answer) != "prod" {
 			return errors.New("aborted")
@@ -175,14 +176,7 @@ func uploadIcons(icons map[string]string, yes bool) error {
 	}
 
 	// The DB is only used to read the per-app R2 credentials.
-	db, err := database.NewCronConnection(database.Config{
-		Host:     utils.GetEnv("DB_HOST", "localhost"),
-		Port:     utils.GetEnv("DB_PORT", "5432"),
-		User:     utils.GetEnv("DB_USER", "postgres"),
-		Password: utils.GetEnv("DB_PASSWORD", ""),
-		DBName:   utils.GetEnv("DB_NAME", "gobackend"),
-		SSLMode:  utils.GetEnv("DB_SSL_MODE", "disable"),
-	})
+	db, err := database.NewCronConnection(dbConfig)
 	if err != nil {
 		return fmt.Errorf("connect to database: %w", err)
 	}

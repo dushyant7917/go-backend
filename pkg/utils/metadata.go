@@ -26,12 +26,20 @@ func (m *Metadata) Scan(value interface{}) error {
 	return json.Unmarshal(bytes, m)
 }
 
-// Value implements the driver.Valuer interface for Metadata
+// JSONValue is the driver.Value for a jsonb column: the JSON text as a string, never a []byte. Behind the transaction pooler
+// the driver uses the simple protocol, which writes a []byte as bytea, and Postgres rejects that for a jsonb column. Every
+// driver.Valuer of a jsonb column should return this.
+func JSONValue(v any) (driver.Value, error) {
+	b, err := json.Marshal(v)
+	return string(b), err
+}
+
+// Value implements the driver.Valuer interface for Metadata; a nil Metadata is stored as {}.
 func (m Metadata) Value() (driver.Value, error) {
 	if m == nil {
-		return json.Marshal(make(map[string]interface{}))
+		m = make(Metadata)
 	}
-	return json.Marshal(m)
+	return JSONValue(m)
 }
 
 // Int reads the whole number stored under key: 0 when the key is absent or holds something else. A number read back from the

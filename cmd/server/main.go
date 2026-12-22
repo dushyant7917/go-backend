@@ -94,14 +94,7 @@ func main() {
 	}
 
 	// Database configuration
-	dbConfig := database.Config{
-		Host:     getEnv("DB_HOST", "localhost"),
-		Port:     getEnv("DB_PORT", "5432"),
-		User:     getEnv("DB_USER", "postgres"),
-		Password: getEnv("DB_PASSWORD", "postgres"),
-		DBName:   getEnv("DB_NAME", "go_backend"),
-		SSLMode:  getEnv("DB_SSL_MODE", "disable"),
-	}
+	dbConfig := database.ConfigFromEnv()
 
 	// Connect to database
 	db, err := database.NewConnection(dbConfig)
