@@ -25,6 +25,7 @@ type Template struct {
 // Spec is everything that differs between apps.
 type Spec struct {
 	AppName         string              // users.app_name, and the app's row in inngest_configs
+	PushTokenKey    string              // users.metadata key the app saves the user's Expo push token under
 	EventName       string              // the Inngest event of one batch
 	FunctionID      string              // the Inngest function that sends it
 	ChannelID       string              // Android notification channel the app created
@@ -47,8 +48,8 @@ type Event = inngestgo.GenericEvent[EventData]
 // Validate catches a Spec that would send blank notifications or fail at the first send: every field is required and the
 // default language must have a text.
 func (s Spec) Validate() error {
-	if s.AppName == "" || s.EventName == "" || s.FunctionID == "" || s.ChannelID == "" || s.DefaultLanguage == "" {
-		return fmt.Errorf("push spec %+v: app name, event name, function id, channel id and default language are required", s)
+	if s.AppName == "" || s.PushTokenKey == "" || s.EventName == "" || s.FunctionID == "" || s.ChannelID == "" || s.DefaultLanguage == "" {
+		return fmt.Errorf("push spec %+v: app name, push token key, event name, function id, channel id and default language are required", s)
 	}
 	if t, ok := s.Messages[s.DefaultLanguage]; !ok || t.Title == "" || t.Body == "" {
 		return fmt.Errorf("push spec %q: the default language %q needs a title and a body", s.AppName, s.DefaultLanguage)

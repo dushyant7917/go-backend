@@ -9,6 +9,7 @@ import (
 // not change: events scheduled before a deploy still carry them.
 var PushSpec = pushbatch.Spec{
 	AppName:         constants.AppNameDailyStory,
+	PushTokenKey:    "push_notification_token",
 	EventName:       "dailystory/push_notification.scheduled",
 	FunctionID:      "dailystory-notification-sender",
 	ChannelID:       "breaking_news",

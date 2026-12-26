@@ -13,6 +13,7 @@ import (
 
 var testSpec = Spec{
 	AppName:         "TestApp",
+	PushTokenKey:    "push_token",
 	EventName:       "test/push.scheduled",
 	FunctionID:      "test-sender",
 	ChannelID:       "test-channel",
@@ -50,11 +51,11 @@ func TestBuildMessages(t *testing.T) {
 func TestBuildUserMessages(t *testing.T) {
 	users := []models.User{
 		{Metadata: nil},
-		{Metadata: utils.Metadata{"push_notification_token": ""}},
-		{Metadata: utils.Metadata{"push_notification_token": "not-a-token"}},
-		{Metadata: utils.Metadata{"push_notification_token": tok, "language_code": "en"}},
-		{Metadata: utils.Metadata{"push_notification_token": tok, "language_code": "gu"}}, // not in this app's Messages
-		{Metadata: utils.Metadata{"push_notification_token": tok}},
+		{Metadata: utils.Metadata{"push_token": ""}},
+		{Metadata: utils.Metadata{"push_token": "not-a-token"}},
+		{Metadata: utils.Metadata{"push_token": tok, "language_code": "en"}},
+		{Metadata: utils.Metadata{"push_token": tok, "language_code": "gu"}}, // not in this app's Messages
+		{Metadata: utils.Metadata{"push_token": tok}},
 	}
 	got := buildUserMessages(testSpec, users, "ts")
 	want := []string{"en", "hi", "hi"}
@@ -138,12 +139,14 @@ func TestValidate(t *testing.T) {
 
 	noDefaultText := testSpec
 	noDefaultText.DefaultLanguage = "fr" // not in Messages: users without a language would get a blank notification
+	noTokenKey := testSpec
+	noTokenKey.PushTokenKey = ""
 	noChannel := testSpec
 	noChannel.ChannelID = ""
 	blankBody := testSpec
 	blankBody.Messages = map[string]Template{"hi": {Title: "t"}}
 
-	for name, s := range map[string]Spec{"default language without text": noDefaultText, "no channel": noChannel, "blank body": blankBody} {
+	for name, s := range map[string]Spec{"default language without text": noDefaultText, "no channel": noChannel, "no token key": noTokenKey, "blank body": blankBody} {
 		if s.Validate() == nil {
 			t.Errorf("%s must be rejected", name)
 		}

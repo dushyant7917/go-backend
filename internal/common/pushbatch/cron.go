@@ -59,7 +59,7 @@ func RunCron(spec Spec) {
 	}
 	log.Printf("[%s] Database connected\n", timestamp)
 
-	users, err := repository.NewUserRepository(db).FindUsersEligibleForPushNotification(spec.AppName, newUserWindowDays)
+	users, err := repository.NewUserRepository(db).FindUsersEligibleForPushNotification(spec.AppName, spec.PushTokenKey, newUserWindowDays)
 	if err != nil {
 		log.Fatalf("[%s] ✗ Failed to find eligible users: %v\n", timestamp, err)
 	}
@@ -112,7 +112,7 @@ func buildUserMessages(spec Spec, users []models.User, timestamp string) []userM
 			continue
 		}
 
-		token, ok := user.Metadata["push_notification_token"].(string)
+		token, ok := user.Metadata[spec.PushTokenKey].(string)
 		if !ok || token == "" {
 			continue
 		}

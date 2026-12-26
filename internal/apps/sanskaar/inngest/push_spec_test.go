@@ -4,7 +4,7 @@ import "testing"
 
 func TestPushSpec(t *testing.T) {
 	s := PushSpec
-	if s.AppName != "Sanskaar" || s.EventName != "sanskaar/push_notification.scheduled" ||
+	if s.AppName != "Sanskaar" || s.PushTokenKey != "expo_push_notification_token" || s.EventName != "sanskaar/push_notification.scheduled" ||
 		s.FunctionID != "sanskaar-notification-sender" || s.ChannelID != "sanskaar-push" || s.DefaultLanguage != "hi" {
 		t.Fatalf("PushSpec identity changed: %+v", s)
 	}

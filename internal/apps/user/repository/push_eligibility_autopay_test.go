@@ -10,10 +10,9 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// Opt-in DB test (needs ALL migrations applied): set AUTOPAY_FULL_IT_DSN as in the referral test.
-//
-// Only NEW users get the push: created within the window, with no active mandate or one-time purchase in either billing stack.
-func TestPushEligibilityNewUsers(t *testing.T) {
+// fullMigrationsDB opens the scratch database with all migrations applied, or skips the test when it is not configured.
+func fullMigrationsDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	dsn := os.Getenv("AUTOPAY_FULL_IT_DSN")
 	if dsn == "" {
 		t.Skip("AUTOPAY_FULL_IT_DSN not set")
@@ -22,6 +21,14 @@ func TestPushEligibilityNewUsers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return db
+}
+
+// Opt-in DB test (needs ALL migrations applied): set AUTOPAY_FULL_IT_DSN as in the referral test.
+//
+// Only NEW users get the push: created within the window, with no active mandate or one-time purchase in either billing stack.
+func TestPushEligibilityNewUsers(t *testing.T) {
+	db := fullMigrationsDB(t)
 
 	const app = "PushItestApp"
 	cfg := uuid.New()
@@ -94,7 +101,7 @@ func TestPushEligibilityNewUsers(t *testing.T) {
 	razorpay(lapsed, "expired")
 	check("older than the window, lapsed subscriber", lapsed, false)
 
-	users, err := NewUserRepository(db).FindUsersEligibleForPushNotification(app, 7)
+	users, err := NewUserRepository(db).FindUsersEligibleForPushNotification(app, "push_notification_token", 7)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +112,44 @@ func TestPushEligibilityNewUsers(t *testing.T) {
 	for _, u := range all {
 		if got[u] != want[u] {
 			t.Errorf("%s: eligible=%v, want %v", names[u], got[u], want[u])
+		}
+	}
+}
+
+// The apps save the Expo token under different metadata keys: only a string under the asked-for key makes a user eligible.
+func TestPushEligibilityTokenKey(t *testing.T) {
+	db := fullMigrationsDB(t)
+
+	const app = "PushKeyItestApp"
+	const key = "expo_push_notification_token"
+	t.Cleanup(func() { db.Exec(`DELETE FROM users WHERE app_name = ?`, app) })
+
+	insert := func(metadata string) uuid.UUID {
+		id := uuid.New()
+		if err := db.Exec(`INSERT INTO users (id, app_name, email, metadata) VALUES (?, ?, ?, ?::jsonb)`,
+			id, app, id.String()+"@example.com", metadata).Error; err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	want := map[uuid.UUID]bool{
+		insert(`{"expo_push_notification_token":"ExponentPushToken[x]"}`): true,  // the app's own key
+		insert(`{"push_notification_token":"ExponentPushToken[x]"}`):      false, // another app's key
+		insert(`{"expo_push_notification_token":null}`):                   false, // key present, no token
+		insert(`{}`): false,
+	}
+
+	users, err := NewUserRepository(db).FindUsersEligibleForPushNotification(app, key, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[uuid.UUID]bool{}
+	for _, u := range users {
+		got[u.ID] = true
+	}
+	for id, eligible := range want {
+		if got[id] != eligible {
+			t.Errorf("user %s: eligible=%v, want %v", id, got[id], eligible)
 		}
 	}
 }

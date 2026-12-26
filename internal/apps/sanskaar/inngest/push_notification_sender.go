@@ -9,6 +9,7 @@ import (
 // user gets it; another language is one more Messages entry.
 var PushSpec = pushbatch.Spec{
 	AppName:         constants.AppNameSanskaar,
+	PushTokenKey:    "expo_push_notification_token",
 	EventName:       "sanskaar/push_notification.scheduled",
 	FunctionID:      "sanskaar-notification-sender",
 	ChannelID:       "sanskaar-push",
