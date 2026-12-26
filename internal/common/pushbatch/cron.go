@@ -15,16 +15,7 @@ import (
 	"github.com/joho/godotenv"
 )
 
-const (
-	batchSize = 10
-
-	// Eligibility window (in days)
-	newUserWindowDays = 7 // users created within this window with no active recurring payment
-
-	// Notification delivery window: now+1h – 9pm IST (3:30pm UTC)
-	windowEndHourUTC   = 15
-	windowEndMinuteUTC = 30
-)
+const batchSize = 10
 
 // ist is for showing times in logs; scheduling itself stays in UTC
 var ist = time.FixedZone("IST", 19800)
@@ -36,7 +27,8 @@ type userMessage struct {
 }
 
 // RunCron is the whole cron of an app: find the eligible new users, split them into batches, and send one Inngest event
-// per batch, spread over now+1h to 9pm IST. It returns when there is nothing to send and exits the process on errors.
+// per batch, spread over now+1h to spec.SpreadHours after that. It returns when there is nothing to send and exits the
+// process on errors.
 func RunCron(spec Spec) {
 	if err := spec.Validate(); err != nil {
 		log.Fatalf("✗ %v\n", err)
@@ -59,7 +51,7 @@ func RunCron(spec Spec) {
 	}
 	log.Printf("[%s] Database connected\n", timestamp)
 
-	users, err := repository.NewUserRepository(db).FindUsersEligibleForPushNotification(spec.AppName, spec.PushTokenKey, newUserWindowDays)
+	users, err := repository.NewUserRepository(db).FindUsersEligibleForPushNotification(spec.AppName, spec.PushTokenKey, spec.NewUserWindowDays)
 	if err != nil {
 		log.Fatalf("[%s] ✗ Failed to find eligible users: %v\n", timestamp, err)
 	}
@@ -77,7 +69,7 @@ func RunCron(spec Spec) {
 	log.Printf("[%s] Scheduling notifications for %d users in batches of %d\n", timestamp, len(msgs), batchSize)
 
 	numBatches := (len(msgs) + batchSize - 1) / batchSize
-	batchTimes := scheduleBatchTimes(numBatches, time.Now())
+	batchTimes := scheduleBatchTimes(numBatches, time.Now(), spec.SpreadHours)
 	log.Printf("[%s] %d batches scheduled from %s to %s (IST)\n",
 		timestamp, numBatches,
 		batchTimes[0].In(ist).Format("15:04"),
@@ -135,12 +127,11 @@ func buildUserMessages(spec Spec, users []models.User, timestamp string) []userM
 	return msgs
 }
 
-// scheduleBatchTimes returns M evenly-spaced times within the now+1h – 9pm IST window.
-// If M == 1 the single batch fires at windowStart (now+1h).
-func scheduleBatchTimes(m int, today time.Time) []time.Time {
-	d := today.UTC()
+// scheduleBatchTimes returns M evenly-spaced times within the window that starts at now+1h and ends spreadHours after
+// that start. If M == 1 the single batch fires at windowStart (now+1h).
+func scheduleBatchTimes(m int, today time.Time, spreadHours int) []time.Time {
 	windowStart := today.UTC().Add(time.Hour).Truncate(time.Minute)
-	windowEnd := time.Date(d.Year(), d.Month(), d.Day(), windowEndHourUTC, windowEndMinuteUTC, 0, 0, time.UTC)
+	windowEnd := windowStart.Add(time.Duration(spreadHours) * time.Hour)
 
 	times := make([]time.Time, m)
 	if m == 1 {

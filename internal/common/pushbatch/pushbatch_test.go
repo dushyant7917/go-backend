@@ -12,12 +12,14 @@ import (
 )
 
 var testSpec = Spec{
-	AppName:         "TestApp",
-	PushTokenKey:    "push_token",
-	EventName:       "test/push.scheduled",
-	FunctionID:      "test-sender",
-	ChannelID:       "test-channel",
-	DefaultLanguage: "hi",
+	AppName:           "TestApp",
+	PushTokenKey:      "push_token",
+	EventName:         "test/push.scheduled",
+	FunctionID:        "test-sender",
+	ChannelID:         "test-channel",
+	NewUserWindowDays: 7,
+	SpreadHours:       13,
+	DefaultLanguage:   "hi",
 	Messages: map[string]Template{
 		"hi": {Title: "hi-title", Body: "hi-body"},
 		"en": {Title: "en-title", Body: "en-body"},
@@ -71,20 +73,28 @@ func TestBuildUserMessages(t *testing.T) {
 
 func TestScheduleBatchTimes(t *testing.T) {
 	now := time.Date(2026, 12, 26, 1, 30, 0, 0, time.UTC) // 7:00 AM IST
-	one := scheduleBatchTimes(1, now)
+	one := scheduleBatchTimes(1, now, 13)
 	if !one[0].Equal(now.Add(time.Hour)) {
 		t.Errorf("a single batch fires at now+1h, got %v", one[0])
 	}
 
-	many := scheduleBatchTimes(5, now)
-	end := time.Date(2026, 12, 26, 15, 30, 0, 0, time.UTC)
+	many := scheduleBatchTimes(5, now, 13)
+	end := now.Add(14 * time.Hour)
 	if !many[0].Equal(now.Add(time.Hour)) || !many[4].Equal(end) {
-		t.Errorf("batches must span now+1h to 9pm IST, got %v .. %v", many[0], many[4])
+		t.Errorf("batches must span now+1h to now+14h, got %v .. %v", many[0], many[4])
 	}
 	for i := 1; i < len(many); i++ {
 		if !many[i].After(many[i-1]) {
 			t.Errorf("times must increase: %v", many)
 		}
+	}
+}
+
+func TestScheduleBatchTimesSpreadHours(t *testing.T) {
+	now := time.Date(2026, 12, 26, 1, 30, 0, 0, time.UTC)
+	got := scheduleBatchTimes(4, now, 6)
+	if !got[0].Equal(now.Add(time.Hour)) || !got[3].Equal(now.Add(7*time.Hour)) {
+		t.Errorf("must span now+1h to now+7h, got %v .. %v", got[0], got[3])
 	}
 }
 
@@ -143,10 +153,14 @@ func TestValidate(t *testing.T) {
 	noTokenKey.PushTokenKey = ""
 	noChannel := testSpec
 	noChannel.ChannelID = ""
+	noWindow := testSpec
+	noWindow.NewUserWindowDays = 0
+	noSpread := testSpec
+	noSpread.SpreadHours = 0
 	blankBody := testSpec
 	blankBody.Messages = map[string]Template{"hi": {Title: "t"}}
 
-	for name, s := range map[string]Spec{"default language without text": noDefaultText, "no channel": noChannel, "no token key": noTokenKey, "blank body": blankBody} {
+	for name, s := range map[string]Spec{"default language without text": noDefaultText, "no channel": noChannel, "no token key": noTokenKey, "blank body": blankBody, "no new user window": noWindow, "no spread hours": noSpread} {
 		if s.Validate() == nil {
 			t.Errorf("%s must be rejected", name)
 		}

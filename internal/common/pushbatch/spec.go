@@ -24,13 +24,15 @@ type Template struct {
 
 // Spec is everything that differs between apps.
 type Spec struct {
-	AppName         string              // users.app_name, and the app's row in inngest_configs
-	PushTokenKey    string              // users.metadata key the app saves the user's Expo push token under
-	EventName       string              // the Inngest event of one batch
-	FunctionID      string              // the Inngest function that sends it
-	ChannelID       string              // Android notification channel the app created
-	DefaultLanguage string              // used for a user without a language, or one with no entry in Messages
-	Messages        map[string]Template // text by language code
+	AppName           string              // users.app_name, and the app's row in inngest_configs
+	PushTokenKey      string              // users.metadata key the app saves the user's Expo push token under
+	EventName         string              // the Inngest event of one batch
+	FunctionID        string              // the Inngest function that sends it
+	ChannelID         string              // Android notification channel the app created
+	NewUserWindowDays int                 // only users created within this many days are pushed
+	SpreadHours       int                 // length of the delivery window, which starts at now+1h (13 = now+1h to now+14h)
+	DefaultLanguage   string              // used for a user without a language, or one with no entry in Messages
+	Messages          map[string]Template // text by language code
 }
 
 // EventData is the payload of one batch event. Tokens and LangCodes are parallel (index i = same user). The JSON names
@@ -50,6 +52,9 @@ type Event = inngestgo.GenericEvent[EventData]
 func (s Spec) Validate() error {
 	if s.AppName == "" || s.PushTokenKey == "" || s.EventName == "" || s.FunctionID == "" || s.ChannelID == "" || s.DefaultLanguage == "" {
 		return fmt.Errorf("push spec %+v: app name, push token key, event name, function id, channel id and default language are required", s)
+	}
+	if s.NewUserWindowDays <= 0 || s.SpreadHours <= 0 {
+		return fmt.Errorf("push spec %q: new user window days and spread hours must be positive", s.AppName)
 	}
 	if t, ok := s.Messages[s.DefaultLanguage]; !ok || t.Title == "" || t.Body == "" {
 		return fmt.Errorf("push spec %q: the default language %q needs a title and a body", s.AppName, s.DefaultLanguage)

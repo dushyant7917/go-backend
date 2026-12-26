@@ -8,6 +8,9 @@ func TestPushSpec(t *testing.T) {
 		s.FunctionID != "sanskaar-notification-sender" || s.ChannelID != "sanskaar-push" || s.DefaultLanguage != "hi" {
 		t.Fatalf("PushSpec identity changed: %+v", s)
 	}
+	if s.NewUserWindowDays != 3 || s.SpreadHours != 6 {
+		t.Errorf("window = %d days, spread = %d h; want 3 days, now+1h to now+7h", s.NewUserWindowDays, s.SpreadHours)
+	}
 	m := s.Messages["hi"]
 	if m.Title != "🙏 भगवान का आशीर्वाद आपका इंतज़ार कर रहा है!" || m.Body != "कहीं आज का शुभ अवसर चूक न जाएं!" {
 		t.Errorf("hindi text = %q / %q", m.Title, m.Body)
