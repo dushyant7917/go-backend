@@ -18,6 +18,9 @@ import (
 	dailystoryInngest "go-backend/internal/apps/dailystory/inngest"
 	dailystoryRepository "go-backend/internal/apps/dailystory/repository"
 	dailystoryService "go-backend/internal/apps/dailystory/service"
+	inngestConfigHandler "go-backend/internal/apps/inngest/config/handler"
+	inngestConfigRepository "go-backend/internal/apps/inngest/config/repository"
+	inngestConfigService "go-backend/internal/apps/inngest/config/service"
 	metaEventHandler "go-backend/internal/apps/meta_event/handler"
 	metaEventRepository "go-backend/internal/apps/meta_event/repository"
 	metaEventService "go-backend/internal/apps/meta_event/service"
@@ -45,6 +48,7 @@ import (
 	referralService "go-backend/internal/apps/referral/service"
 	sanskaarHandler "go-backend/internal/apps/sanskaar/handler"
 	"go-backend/internal/apps/sanskaar/hinducalendar"
+	sanskaarInngest "go-backend/internal/apps/sanskaar/inngest"
 	sanskaarRepository "go-backend/internal/apps/sanskaar/repository"
 	sanskaarService "go-backend/internal/apps/sanskaar/service"
 	truecallerHandler "go-backend/internal/apps/truecaller/handler"
@@ -53,6 +57,7 @@ import (
 	userHandler "go-backend/internal/apps/user/handler"
 	userRepository "go-backend/internal/apps/user/repository"
 	userService "go-backend/internal/apps/user/service"
+	"go-backend/internal/common/constants"
 	"go-backend/internal/common/database"
 	"go-backend/internal/common/middleware"
 	"go-backend/internal/common/subscriptionstatus"
@@ -191,6 +196,10 @@ func main() {
 	phoneOTPH := otpHandler.NewPhoneOTPHandler(phoneOTPSvc)
 	emailOTPH := otpHandler.NewEmailOTPHandler(emailOTPSvc)
 
+	// Inngest credentials per app (a separate Inngest account for each app), stored encrypted in the DB.
+	inngestConfigSvc := inngestConfigService.New(inngestConfigRepository.NewConfigRepository(db))
+	inngestConfigH := inngestConfigHandler.New(inngestConfigSvc)
+
 	// Truecaller login: a second way to verify a phone number, beside OTP. Client ids are per app, stored in the DB.
 	truecallerH := truecallerHandler.New(truecallerService.New(
 		truecallerRepository.NewConfigRepository(db), truecaller.New(), env,
@@ -309,22 +318,30 @@ func main() {
 	// Truecaller config creation endpoint (before CORS middleware for admin access)
 	router.POST("/api/v1/truecaller-configs", truecallerH.CreateConfig)
 
-	// Inngest function handler — server-to-server, no CORS needed
+	// Inngest config creation endpoint (before CORS middleware for admin access)
+	router.POST("/api/v1/inngest-configs", inngestConfigH.CreateConfig)
+
+	// Inngest function handlers — server-to-server, no CORS needed. One route per app, /api/inngest/<app>, each with its
+	// own Inngest account: the credentials are the app's row in inngest_configs, read on the first request (503 until the
+	// row exists), so there is no INNGEST_* env var.
 	pushClient := notification.NewExpoPushClient()
 	waClient := notification.NewWhatsAppClient(
 		getEnv("WHATSAPP_ACCESS_TOKEN", ""),
 		getEnv("WHATSAPP_PHONE_NUMBER_ID", ""),
 	)
-	inngestClient, err := inngestgo.NewClient(inngestgo.ClientOpts{
-		AppID: getEnv("INNGEST_APP_ID", "go-backend"),
-	})
-	if err != nil {
-		log.Fatalf("Failed to create Inngest client: %v", err)
-	}
-	if regErr := dailystoryInngest.RegisterFunctions(inngestClient, pushClient, waClient); regErr != nil {
-		log.Fatalf("Failed to register Inngest functions: %v", regErr)
-	}
-	router.Any("/api/inngest", gin.WrapH(inngestClient.Serve()))
+	inngestServer := inngestConfigHandler.NewServer(inngestConfigSvc, env)
+	router.Any("/api/inngest/dailystory", inngestServer.Handler(inngestConfigHandler.App{
+		Name: constants.AppNameDailyStory,
+		Register: func(client inngestgo.Client) error {
+			return dailystoryInngest.RegisterFunctions(client, pushClient, waClient)
+		},
+	}))
+	router.Any("/api/inngest/sanskaar", inngestServer.Handler(inngestConfigHandler.App{
+		Name: constants.AppNameSanskaar,
+		Register: func(client inngestgo.Client) error {
+			return sanskaarInngest.RegisterFunctions(client, pushClient)
+		},
+	}))
 
 	// Setup CORS middleware
 	router.Use(middleware.SetupCORS(env))

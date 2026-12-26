@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"go-backend/internal/apps/dailystory/inngest"
+	inngestconfig "go-backend/internal/apps/inngest/config/service"
+	"go-backend/internal/common/constants"
 	"go-backend/internal/common/database"
 	"go-backend/pkg/notification"
 	"go-backend/pkg/utils"
 
-	"github.com/inngest/inngestgo"
 	"github.com/joho/godotenv"
 )
 
@@ -79,9 +80,7 @@ func main() {
 		phones = phones[:maxTotal]
 	}
 
-	inngestClient, err := inngestgo.NewClient(inngestgo.ClientOpts{
-		AppID: utils.GetEnv("INNGEST_APP_ID", "go-backend"),
-	})
+	inngestClient, err := inngestconfig.NewClientForApp(db, constants.AppNameDailyStory, env)
 	if err != nil {
 		log.Fatalf("failed to create Inngest client: %v", err)
 	}

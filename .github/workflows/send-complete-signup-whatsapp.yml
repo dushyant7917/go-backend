@@ -40,8 +40,7 @@ jobs:
           DB_NAME: ${{ secrets.DB_NAME }}
           DB_SSL_MODE: ${{ secrets.DB_SSL_MODE }}
           WHATSAPP_IMAGE_BASE_URL: ${{ secrets.WHATSAPP_IMAGE_BASE_URL }}
-          INNGEST_APP_ID: ${{ secrets.INNGEST_APP_ID }}
-          INNGEST_EVENT_KEY: ${{ secrets.INNGEST_EVENT_KEY }}
+          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
         run: |
           cd cron-jobs/send_complete_signup_whatsapp
           go run main.go

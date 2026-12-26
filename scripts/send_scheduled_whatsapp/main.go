@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"go-backend/internal/apps/dailystory/inngest"
+	inngestconfig "go-backend/internal/apps/inngest/config/service"
+	"go-backend/internal/common/constants"
+	"go-backend/internal/common/database"
 	"go-backend/pkg/notification"
 	"go-backend/pkg/utils"
 
-	"github.com/inngest/inngestgo"
 	"github.com/joho/godotenv"
 )
 
@@ -37,8 +39,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "Required env vars:")
 		fmt.Fprintln(os.Stderr, "  WHATSAPP_IMAGE_BASE_URL  Base URL for template images (e.g. https://cdn.example.com)")
-		fmt.Fprintln(os.Stderr, "  INNGEST_APP_ID        Inngest application ID (default: go-backend)")
-		fmt.Fprintln(os.Stderr, "  INNGEST_EVENT_KEY     Inngest event API key")
+		fmt.Fprintln(os.Stderr, "  ENCRYPTION_KEY, DB_*     read the DailyStoryApp Inngest credentials from inngest_configs")
 		os.Exit(1)
 	}
 
@@ -70,9 +71,11 @@ func main() {
 		records = records[:maxTotal]
 	}
 
-	inngestClient, err := inngestgo.NewClient(inngestgo.ClientOpts{
-		AppID: utils.GetEnv("INNGEST_APP_ID", "go-backend"),
-	})
+	db, err := database.NewCronConnection(database.ConfigFromEnv())
+	if err != nil {
+		log.Fatalf("failed to connect to database: %v", err)
+	}
+	inngestClient, err := inngestconfig.NewClientForApp(db, constants.AppNameDailyStory, env)
 	if err != nil {
 		log.Fatalf("failed to create Inngest client: %v", err)
 	}
