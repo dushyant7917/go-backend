@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/stdlib"
 	"go-backend/pkg/utils"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -102,26 +103,19 @@ func withTransactionPooler(config Config) (Config, bool) {
 
 func newConnectionWithProfile(config Config, profile PoolProfile, logLevel logger.LogLevel) (*gorm.DB, error) {
 	config, transactionMode := withTransactionPooler(config)
-	dsn := fmt.Sprintf(
-		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		config.Host,
-		config.Port,
-		config.User,
-		config.Password,
-		config.DBName,
-		config.SSLMode,
-	)
-
-	db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: transactionMode}), &gorm.Config{
-		Logger: logger.Default.LogMode(logLevel),
-	})
+	pgxConfig, err := newPgxConfig(config, transactionMode, defaultDialTuning)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
+	// gorm is handed an already-opened *sql.DB (instead of a DSN) so the connections use the tuned dialer, see dialTuning.
+	sqlDB := stdlib.OpenDB(*pgxConfig)
 
-	sqlDB, err := db.DB()
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
+		Logger: logger.Default.LogMode(logLevel),
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get underlying sql.DB: %w", err)
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
 
 	sqlDB.SetMaxOpenConns(profile.MaxOpenConns)
